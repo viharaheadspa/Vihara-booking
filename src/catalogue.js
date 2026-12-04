@@ -267,10 +267,21 @@ export const ROSTER = [
   { staff: ELISA, location: PARKDALE, days: [3, 4, 5, 6] },
 ]
 
+// ── Closed periods: nobody can be booked online on these dates (both locations) ──
+// from / until are inclusive, "YYYY-MM-DD".
+export const CLOSED_PERIODS = [
+  { from: '2026-12-24', until: '2027-01-05', reason: 'Christmas break — reopening Wednesday 6 January' },
+]
+
+export function isClosed(dateStr) {
+  return CLOSED_PERIODS.some(p => dateStr >= p.from && dateStr <= p.until)
+}
+
 const dayNumber = (dateStr) => Math.round(new Date(`${dateStr}T12:00:00Z`).getTime() / 86400000)
 
 // Is this therapist working at this location on this date ("YYYY-MM-DD")?
 export function isRostered(staffId, locationId, dateStr) {
+  if (isClosed(dateStr)) return false
   const dow = new Date(`${dateStr}T12:00:00Z`).getUTCDay()
   return ROSTER.some(r =>
     r.staff === staffId && r.location === locationId && r.days.includes(dow) &&
