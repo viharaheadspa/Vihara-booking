@@ -246,17 +246,21 @@ export const OPENING_HOURS = {
 // ── Roster: who works where, and on which days ───────────────────────────────
 // days: 0 = Sunday … 6 = Saturday.
 // fortnightlyFrom: works that day every second week, starting on this date.
+// from / until: only applies on or after / on or before this date ("YYYY-MM-DD").
 // Clients can only book a therapist on a day they're rostered at that location.
 export const ROSTER = [
-  // Sianne — Parkdale Thursdays; Dromana Wednesdays & Saturdays; Dromana Fridays rotating with Bee
+  // Sianne — Parkdale Thursdays; Dromana Wednesdays & Saturdays
   { staff: SIANNE, location: PARKDALE, days: [4] },
   { staff: SIANNE, location: DROMANA, days: [3, 6] },
-  { staff: SIANNE, location: DROMANA, days: [5], fortnightlyFrom: '2026-12-04' }, // TO CONFIRM which Friday is whose
-  // Bee — Parkdale Wednesdays & Saturdays; Fridays alternate between Parkdale and Dromana
+  // Fridays: Sianne at Parkdale for the rest of 2026, then Dromana every Friday from January 2027
+  { staff: SIANNE, location: PARKDALE, days: [5], until: '2026-12-31' },
+  { staff: SIANNE, location: DROMANA, days: [5], from: '2027-01-01' },
+  // Bee — Parkdale Wednesdays & Saturdays (no Thursdays)
   { staff: BEE, location: PARKDALE, days: [3, 6] },
-  { staff: BEE, location: PARKDALE, days: [5], fortnightlyFrom: '2026-12-04' },
-  { staff: BEE, location: DROMANA, days: [5], fortnightlyFrom: '2026-12-11' },
-  // Alexia — Parkdale Saturdays and every second Friday (TO CONFIRM which Fridays)
+  // Fridays: Bee at Dromana for the rest of 2026, then Parkdale every Friday from January 2027
+  { staff: BEE, location: DROMANA, days: [5], until: '2026-12-31' },
+  { staff: BEE, location: PARKDALE, days: [5], from: '2027-01-01' },
+  // Alexia — Parkdale Saturdays and every second Friday (TO CONFIRM which Fridays; likely moving to Behind the Mirror in 2027)
   { staff: ALEXIA, location: PARKDALE, days: [6] },
   { staff: ALEXIA, location: PARKDALE, days: [5], fortnightlyFrom: '2026-12-11' },
   // Elisa — Parkdale Wednesday to Saturday
@@ -270,6 +274,7 @@ export function isRostered(staffId, locationId, dateStr) {
   const dow = new Date(`${dateStr}T12:00:00Z`).getUTCDay()
   return ROSTER.some(r =>
     r.staff === staffId && r.location === locationId && r.days.includes(dow) &&
+    (!r.from || dateStr >= r.from) && (!r.until || dateStr <= r.until) &&
     (!r.fortnightlyFrom || (((dayNumber(dateStr) - dayNumber(r.fortnightlyFrom)) / 7) % 2 + 2) % 2 === 0)
   )
 }
