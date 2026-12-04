@@ -22,7 +22,7 @@ const ALL_HEAD_SPA = [ALEXIA, BEE, ELISA, SIANNE]
 export const DEFAULT_STAFF = [
   { id: ALEXIA, name: 'Alexia', role: 'Massage & Head Spa Therapist' },
   { id: BEE, name: 'Bee', role: 'Head Spa Therapist & Reiki Practitioner' },
-  { id: ELISA, name: 'Elisa', role: 'Holistic Wellness Practitioner' },
+  { id: ELISA, name: 'Elisa', role: 'Massage Therapist' },
   { id: SIANNE, name: 'Sianne', role: 'Director, Clinical Hypnotherapist & Holistic Practitioner' },
 ]
 
