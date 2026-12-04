@@ -5,6 +5,7 @@
 // Vercel settings needed to switch it on:
 //   RESEND_API_KEY      — from resend.com → API Keys
 //   EMAIL_FROM          — e.g. "Vihara Head Spa <bookings@viharaheadspa.com.au>" (domain verified in Resend)
+//   EMAIL_REPLY_TO      — optional, where client replies go (default hello@viharaheadspa.com.au)
 //   EMAIL_STAFF_COPY    — optional, e.g. "hello@viharaheadspa.com.au" to get a copy of every booking
 
 
@@ -20,6 +21,8 @@ const LOCATIONS = {
 }
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
+// Names exactly as typed can be all lowercase ("sianne") — start each word with a capital.
+const cap = (s) => String(s ?? '').trim().replace(/(^|[\s'-])(\p{L})/gu, (m, p, c) => p + c.toUpperCase())
 const money = (n) => Number.isInteger(Number(n)) ? `$${n}` : `$${Number(n).toFixed(2)}`
 
 function when(startISO) {
@@ -48,14 +51,14 @@ export async function sendConfirmation({ ref, b, q, amountPaid, staffName }) {
       <div style="text-align:center;letter-spacing:3px;font-size:13px;color:#8A7060">VIHARA HEAD SPA</div>
       <h1 style="font-weight:normal;text-align:center;font-size:26px;margin:16px 0 8px">Your ritual is booked</h1>
       <p style="text-align:center;color:#8A7060;margin:0 0 24px">Booking reference ${esc(ref)}</p>
-      <p>Dear ${esc(b.customer.firstName)},</p>
+      <p>Dear ${esc(cap(b.customer.firstName))},</p>
       <p>Thank you for booking with us. We look forward to welcoming you.</p>
       <table style="width:100%;border-collapse:collapse;margin:20px 0;font-size:15px">
         <tr><td style="padding:6px 0;color:#8A7060;width:110px">When</td><td>${esc(when(b.startISO))}</td></tr>
         <tr><td style="padding:6px 0;color:#8A7060">Where</td><td>Vihara ${esc(loc.name)}<br>${esc(loc.address)}</td></tr>
         ${staffName ? `<tr><td style="padding:6px 0;color:#8A7060">With</td><td>${esc(staffName)}</td></tr>` : ''}
         <tr><td style="padding:6px 0;color:#8A7060;vertical-align:top">Treatment</td><td>${items.join('<br>')}</td></tr>
-        ${b.isCouples ? `<tr><td style="padding:6px 0;color:#8A7060">Guests</td><td>${esc(b.customer.firstName)} &amp; ${esc(b.customer2.firstName)}</td></tr>` : ''}
+        ${b.isCouples ? `<tr><td style="padding:6px 0;color:#8A7060">Guests</td><td>${esc(cap(b.customer.firstName))} &amp; ${esc(cap(b.customer2.firstName))}</td></tr>` : ''}
         <tr><td style="padding:6px 0;color:#8A7060">Total</td><td>${money(q.total)}</td></tr>
         <tr><td style="padding:6px 0;color:#8A7060">Paid</td><td>${money(paid)}</td></tr>
         ${balance > 0 ? `<tr><td style="padding:6px 0;color:#8A7060">To pay on the day</td><td>${money(balance)}</td></tr>` : ''}
@@ -82,7 +85,8 @@ export async function sendConfirmation({ ref, b, q, amountPaid, staffName }) {
   const payload = {
     from,
     to: [b.customer.email],
-    reply_to: 'hello@viharaheadspa.com.au',
+    // Where client replies go. Set EMAIL_REPLY_TO in Vercel to change it.
+    reply_to: process.env.EMAIL_REPLY_TO || 'hello@viharaheadspa.com.au',
     subject: `Your Vihara booking — ${when(b.startISO)}`,
     html, text,
   }

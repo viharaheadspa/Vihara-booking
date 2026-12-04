@@ -18,9 +18,13 @@ language sql stable security definer set search_path = public as $$
   select exists (select 1 from admin_users where lower(email) = lower(coalesce(auth.jwt() ->> 'email', '')))
 $$;
 
-insert into admin_users (email) values ('viharaheadspa@gmail.com') on conflict do nothing;
--- Add other staff who need admin, e.g.:
--- insert into admin_users (email) values ('bee@example.com') on conflict do nothing;
+insert into admin_users (email) values
+  ('viharaheadspa@gmail.com'),        -- Sianne
+  ('elisa@inoraliving.com.au'),       -- Elisa
+  ('britt_macqueen@hotmail.com')      -- Bee
+on conflict do nothing;
+-- To add someone later (e.g. Alexia):
+-- insert into admin_users (email) values ('their@email.com') on conflict do nothing;
 
 -- Remove public access to private data
 drop policy if exists "anon can select appointments"      on appointments;
