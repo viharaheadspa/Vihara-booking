@@ -4,7 +4,7 @@
 // the price, the deposit, gift card balance, and whether the time is still free.
 
 import { createClient } from '@supabase/supabase-js'
-import { DEFAULT_CATEGORIES, DEFAULT_ADDONS, DEFAULT_STAFF, DEFAULT_SETTINGS, hoursFor, offeredAt, isRostered } from '../../src/catalogue.js'
+import { DEFAULT_CATEGORIES, DEFAULT_ADDONS, DEFAULT_STAFF, DEFAULT_SETTINGS, hoursFor, offeredAt, isRostered, applyCatalogue } from '../../src/catalogue.js'
 import { melParts } from '../../src/time.js'
 import { sendConfirmation } from './email.js'
 import { isEmail, isPhone } from '../../src/validate.js'
@@ -57,7 +57,20 @@ export function normalise(raw) {
 }
 
 // Works out the price from the catalogue on the server. Throws if anything doesn't add up.
-export async function quote(b, { checkGiftCard = true } = {}) {
+// Load the menu as edited in Admin → Setup (refreshed every 30 seconds)
+let catalogueLoadedAt = 0
+export async function loadCatalogue() {
+  if (Date.now() - catalogueLoadedAt < 30000) return
+  try {
+    const { data, error } = await db().from('catalogue_overrides').select('data').eq('id', 'main').maybeSingle()
+    if (error) throw error
+    if (data?.data) applyCatalogue(data.data)
+    catalogueLoadedAt = Date.now()
+  } catch (e) { console.error('Could not load the edited menu, using the built-in one:', e?.message || e) }
+}
+
+export async function quote(b, { checkGiftCard = true, allowHidden = false } = {}) {
+  await loadCatalogue()
   if (!LOCATION_IDS.includes(b.locationId)) throw new BookingError('Unknown location.')
   if (!b.serviceIds.length) throw new BookingError('Please choose a treatment.')
 
@@ -68,6 +81,7 @@ export async function quote(b, { checkGiftCard = true } = {}) {
     }
     throw new BookingError('That treatment is no longer available. Please refresh the page.')
   })
+  if (!allowHidden && services.some(s => s.hidden)) throw new BookingError('That treatment is no longer available online. Please contact us to book.')
   if (services.some(s => !offeredAt(s, b.locationId))) {
     throw new BookingError('That treatment is not available at this location. Please choose another.')
   }
@@ -79,7 +93,7 @@ export async function quote(b, { checkGiftCard = true } = {}) {
   if (b.isCouples && b.addonIds.length) throw new BookingError('Add-ons are not available for couples bookings.')
   const addons = b.addonIds.map(id => {
     const a = DEFAULT_ADDONS.find(x => x.id === id)
-    if (!a || !allowedAddons.has(id)) throw new BookingError('That add-on is not available. Please refresh the page.')
+    if (!a || !allowedAddons.has(id) || (a.hidden && !allowHidden)) throw new BookingError('That add-on is not available. Please refresh the page.')
     return a
   })
 
@@ -341,7 +355,7 @@ export async function saveFromPaymentIntent(pi) {
   if (pi.status !== 'succeeded') throw new BookingError('Payment has not gone through yet.', 402)
   const b = fromMetadata(pi.metadata)
   // Gift card was checked when the payment was set up; use that discount rather than re-checking
-  const q = await quote(b, { checkGiftCard: false })
+  const q = await quote(b, { checkGiftCard: false, allowHidden: true })
   q.discount = Number(pi.metadata.gc_discount || 0)
   return saveBooking(b, q, { paymentIntentId: pi.id, amountPaid: pi.amount_received / 100 })
 }

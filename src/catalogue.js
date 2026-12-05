@@ -318,3 +318,25 @@ export const DEFAULT_SETTINGS = {
   businessAddress: '1 Chandler Street, Parkdale VIC 3195',
   adminPin: '1234',
 }
+
+// ── Changes made in Admin → Setup ─────────────────────────────────────────────
+// Edits to treatments, prices, add-ons and staff are saved in the database
+// (table catalogue_overrides) and applied on top of the lists above, by both the
+// booking page and the payment API. The saved copy is a full snapshot of each list.
+export function applyCatalogue(data) {
+  if (!data || typeof data !== 'object') return
+  if (Array.isArray(data.categories) && data.categories.length) {
+    DEFAULT_CATEGORIES.splice(0, DEFAULT_CATEGORIES.length, ...data.categories)
+  }
+  if (Array.isArray(data.addons) && data.addons.length) {
+    DEFAULT_ADDONS.splice(0, DEFAULT_ADDONS.length, ...data.addons)
+  }
+  if (Array.isArray(data.staff)) {
+    // Only names and titles can change here; the people themselves come from the roster above
+    const byId = Object.fromEntries(data.staff.map(s => [s.id, s]))
+    DEFAULT_STAFF.forEach((s, i) => {
+      const o = byId[s.id]
+      if (o) DEFAULT_STAFF[i] = { ...s, name: o.name || s.name, role: o.role ?? s.role }
+    })
+  }
+}

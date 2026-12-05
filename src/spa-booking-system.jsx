@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useRef } from 'react'
 import { createClient } from '@supabase/supabase-js'
-import { DEFAULT_ADDONS, DEFAULT_CATEGORIES, DEFAULT_STAFF, DEFAULT_SETTINGS, hoursFor, offeredAt, isRostered, worksAt } from './catalogue.js'
+import { DEFAULT_ADDONS, DEFAULT_CATEGORIES, DEFAULT_STAFF, DEFAULT_SETTINGS, ROSTER, hoursFor, offeredAt, isRostered, worksAt, applyCatalogue } from './catalogue.js'
 import { melOffset } from './time.js'
 import { isEmail, isPhone } from './validate.js'
 
@@ -122,6 +122,17 @@ export default function SpaBookingSystem() {
   const [allAddons, setAllAddons] = useState(DEFAULT_ADDONS)
   const [staff, setStaff] = useState(DEFAULT_STAFF)
   const [settings, setSettings] = useState(() => isAdmin ? loadData('settings', DEFAULT_SETTINGS) : DEFAULT_SETTINGS)
+  // Menu as edited in Admin → Setup
+  useEffect(() => {
+    if (!supabase) return
+    supabase.from('catalogue_overrides').select('data').eq('id', 'main').maybeSingle().then(({ data }) => {
+      if (!data?.data) return
+      applyCatalogue(data.data)
+      setCategories(JSON.parse(JSON.stringify(DEFAULT_CATEGORIES)))
+      setAllAddons(JSON.parse(JSON.stringify(DEFAULT_ADDONS)))
+      setStaff(JSON.parse(JSON.stringify(DEFAULT_STAFF)))
+    })
+  }, [])
 
   // Location selection (pre-booking)
   const [selectedLocation, setSelectedLocation] = useState(null) // null | LOCATIONS[n]
@@ -211,7 +222,7 @@ export default function SpaBookingSystem() {
     // Only show treatments offered at the chosen location; hide empty categories
     const locId = selectedLocation?.id
     return cats
-      .map(c => ({ ...c, services: c.services.filter(s => offeredAt(s, locId)) }))
+      .map(c => ({ ...c, services: c.services.filter(s => offeredAt(s, locId) && !s.hidden) }))
       .filter(c => c.services.length > 0)
   }, [categories, bookingFor, selectedLocation])
 
@@ -250,7 +261,7 @@ export default function SpaBookingSystem() {
   const relevantAddons = useMemo(() => {
     if (chosenServices.length === 0) return []
     const ids = new Set(chosenServices.flatMap(s => s.addons || []))
-    return allAddons.filter(a => ids.has(a.id))
+    return allAddons.filter(a => ids.has(a.id) && !a.hidden)
   }, [chosenServices, allAddons])
 
   // Load time slots when date or staff changes
@@ -2152,24 +2163,28 @@ function AdminGiftCards() {
 }
 
 function AdminPanel({ categories, setCategories, allAddons, setAllAddons, staff, setStaff, settings, setSettings, adminTab, setAdminTab, onLogout }) {
+  const catProps = { categories, setCategories, allAddons, setAllAddons, staff, setStaff }
   const navItems = [
     ['dashboard', '⌂  Dashboard'],
     ['calendar', '◫  Calendar'],
     ['appointments', '◷  Appointments'],
     ['clients', '◯  Clients'],
     ['invoices', '⊘  Invoices'],
+    ['giftcards', '❖  Gift cards'],
+    ['-', 'Setup'],
     ['services', '✦  Services'],
     ['addons', '+  Add-ons'],
     ['staff', '◈  Staff'],
     ['daysoff', '☾  Days off'],
-    ['giftcards', '❖  Gift cards'],
     ['settings', '⚙  Settings'],
   ]
   return (
     <div style={S.adminPage}>
       <aside style={S.adminSidebar}>
         <div style={S.adminLogo}>Vihara<br /><span style={{ fontWeight: 400, fontSize: 13 }}>Admin</span></div>
-        {navItems.map(([key, label]) => (
+        {navItems.map(([key, label]) => key === '-' ? (
+          <div key={label} style={{ fontSize: 11, letterSpacing: 1.5, textTransform: 'uppercase', color: 'rgba(255,255,255,0.4)', margin: '14px 0 4px 14px' }}>{label}</div>
+        ) : (
           <button key={key} style={{...S.adminNavBtn, ...(adminTab === key ? S.adminNavActive : {})}} onClick={() => setAdminTab(key)}>
             {label}
           </button>
@@ -2185,9 +2200,9 @@ function AdminPanel({ categories, setCategories, allAddons, setAllAddons, staff,
         {adminTab === 'appointments'  && <AdminAppointments staff={staff} />}
         {adminTab === 'clients'       && <AdminClients />}
         {adminTab === 'invoices'      && <AdminInvoices />}
-        {adminTab === 'services'      && <AdminServices categories={categories} setCategories={setCategories} allAddons={allAddons} staff={staff} />}
-        {adminTab === 'addons'        && <AdminAddons allAddons={allAddons} setAllAddons={setAllAddons} />}
-        {adminTab === 'staff'         && <AdminStaff staff={staff} setStaff={setStaff} />}
+        {adminTab === 'services'      && <AdminServices {...catProps} />}
+        {adminTab === 'addons'        && <AdminAddons {...catProps} />}
+        {adminTab === 'staff'         && <AdminStaff {...catProps} />}
         {adminTab === 'settings'      && <AdminSettings settings={settings} setSettings={setSettings} />}
         {adminTab === 'daysoff'       && <AdminDaysOff staff={staff} />}
         {adminTab === 'giftcards'     && <AdminGiftCards />}
@@ -3794,58 +3809,304 @@ function ApptStatusBadge({ status }) {
   )
 }
 
-function AdminServices({ categories, setCategories, allAddons, staff }) {
+// ── Setup: services, add-ons and staff (saved to the database) ────────────────
+const LOC_CHOICES = [['00000000-0000-0000-0000-000000000001', 'Parkdale'], ['00000000-0000-0000-0000-000000000002', 'Dromana']]
+const clone = (x) => JSON.parse(JSON.stringify(x))
+
+async function saveCatalogue({ categories, addons, staff }) {
+  const data = { categories: clone(categories), addons: clone(addons), staff: staff.map(({ id, name, role }) => ({ id, name, role })) }
+  if (!supabase) throw new Error('Not connected to the database.')
+  const { error } = await supabase.from('catalogue_overrides').upsert({ id: 'main', data, updated_at: new Date().toISOString() })
+  if (error) throw new Error(error.message.includes('catalogue_overrides') ? 'The setup table is missing — run the 2026-12-05 setup SQL in Supabase first.' : error.message)
+  applyCatalogue(data)
+}
+
+function useCatalogueSaver({ categories, setCategories, allAddons, setAllAddons, staff, setStaff }) {
+  return async (next) => {
+    await saveCatalogue({ categories: next.categories ?? categories, addons: next.addons ?? allAddons, staff: next.staff ?? staff })
+    setCategories(clone(DEFAULT_CATEGORIES)); setAllAddons(clone(DEFAULT_ADDONS)); setStaff(clone(DEFAULT_STAFF))
+  }
+}
+
+const chk = (on) => ({ display: 'flex', alignItems: 'center', gap: 8, padding: '7px 10px', borderRadius: 8, border: `1px solid ${on ? WALNUT : BORDER}`, background: on ? CREAM : WHITE, cursor: 'pointer', fontSize: 13, color: WALNUT })
+function CheckChips({ options, value, onChange }) {
+  const set = new Set(value || [])
   return (
-    <div>
-      <h2 style={S.adminPageTitle}>Services</h2>
-      {categories.map(cat => (
-        <div key={cat.id} style={S.adminCard}>
-          <h3 style={S.adminCardTitle}>{cat.name}</h3>
-          {cat.services.map(svc => (
-            <div key={svc.id} style={S.adminRow}>
-              <div>
-                <span style={{ fontWeight: 600 }}>{svc.name}</span>
-                {svc.couples && <span style={S.adminBadge}>Couples</span>}
-              </div>
-              <span style={S.adminMeta}>{fmt(svc.duration)} · ${svc.price}</span>
-            </div>
-          ))}
-        </div>
+    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+      {options.map(([id, label]) => (
+        <label key={id} style={chk(set.has(id))}>
+          <input type="checkbox" checked={set.has(id)} onChange={e => { const n = new Set(set); e.target.checked ? n.add(id) : n.delete(id); onChange([...n]) }} />
+          {label}
+        </label>
       ))}
     </div>
   )
 }
 
-function AdminAddons({ allAddons, setAllAddons }) {
+function SetupModal({ title, children, onClose, onSave, saving, error }) {
   return (
-    <div>
-      <h2 style={S.adminPageTitle}>Add-ons</h2>
-      <div style={S.adminCard}>
-        {allAddons.map(a => (
-          <div key={a.id} style={S.adminRow}>
-            <span style={{ fontWeight: 600 }}>{a.name}</span>
-            <span style={S.adminMeta}>{a.duration > 0 ? `+${fmt(a.duration)} · ` : ''}${a.price}</span>
-          </div>
-        ))}
+    <div style={S.modalOverlay}>
+      <div style={{ ...S.modal, maxWidth: 620, maxHeight: '90vh', overflowY: 'auto' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
+          <h3 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: WALNUT, fontFamily: "'Cormorant Garamond', Georgia, serif" }}>{title}</h3>
+          <button style={S.modalClose} onClick={onClose}>✕</button>
+        </div>
+        {children}
+        {error && <div style={{ color: '#c0392b', fontSize: 13, marginTop: 10, padding: '8px 12px', background: '#fdf0ee', borderRadius: 8 }}>{error}</div>}
+        <div style={{ display: 'flex', gap: 10, marginTop: 20 }}>
+          <button style={{ ...S.ghostBtn, flex: 1 }} onClick={onClose} disabled={saving}>Cancel</button>
+          <button style={{ ...S.primaryBtn, flex: 2, opacity: saving ? 0.7 : 1 }} onClick={onSave} disabled={saving}>{saving ? 'Saving…' : 'Save changes'}</button>
+        </div>
       </div>
     </div>
   )
 }
 
-function AdminStaff({ staff, setStaff }) {
+const Field = ({ label, children, hint }) => (
+  <div style={{ ...S.formField, marginBottom: 14 }}>
+    <label style={S.fieldLabel}>{label}</label>
+    {children}
+    {hint && <div style={{ fontSize: 12, color: SAGE, marginTop: 4 }}>{hint}</div>}
+  </div>
+)
+
+function ServiceEditor({ svc, catId, couples, staff, allAddons, onClose, onSave }) {
+  const [f, setF] = useState(() => ({ name: '', price: '', duration: 60, description: '', locations: LOC_CHOICES.map(l => l[0]), staff: staff.map(s => s.id), addons: [], hidden: false, ...clone(svc || {}) }))
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const up = (k) => (e) => setF(p => ({ ...p, [k]: e.target.value }))
+  const save = async () => {
+    setError('')
+    if (!f.name.trim()) return setError('Please enter a name.')
+    const price = Number(f.price), duration = Number(f.duration)
+    if (!(price >= 0)) return setError('Please enter a price.')
+    if (!(duration > 0) || duration % 5) return setError('Please enter the length in minutes (a multiple of 5).')
+    if (!f.locations.length) return setError('Please choose at least one location.')
+    if (!f.staff.length) return setError('Please choose at least one therapist.')
+    setSaving(true)
+    try { await onSave({ ...f, name: f.name.trim(), price, duration }, catId); onClose() }
+    catch (e) { setError(e.message) } finally { setSaving(false) }
+  }
+  return (
+    <SetupModal title={svc ? 'Edit treatment' : 'New treatment'} onClose={onClose} onSave={save} saving={saving} error={error}>
+      <Field label="Name"><input style={S.input} value={f.name} onChange={up('name')} /></Field>
+      <div style={S.formRow}>
+        <Field label={couples ? 'Price for two ($)' : 'Price ($)'}><input style={S.input} inputMode="decimal" value={f.price} onChange={up('price')} /></Field>
+        <Field label="Length (minutes)"><input style={S.input} inputMode="numeric" value={f.duration} onChange={up('duration')} /></Field>
+      </div>
+      <Field label="Description" hint="Shown to clients on the booking page.">
+        <textarea style={{ ...S.input, minHeight: 120, resize: 'vertical', fontFamily: 'inherit', lineHeight: 1.5 }} value={f.description || ''} onChange={up('description')} />
+      </Field>
+      <Field label="Offered at"><CheckChips options={LOC_CHOICES} value={f.locations} onChange={v => setF(p => ({ ...p, locations: v }))} /></Field>
+      <Field label="Therapists who can do it"><CheckChips options={staff.map(s => [s.id, s.name])} value={f.staff} onChange={v => setF(p => ({ ...p, staff: v }))} /></Field>
+      {!couples && (
+        <Field label="Add-ons clients can choose"><CheckChips options={allAddons.map(a => [a.id, `${a.name} · $${a.price}`])} value={f.addons} onChange={v => setF(p => ({ ...p, addons: v }))} /></Field>
+      )}
+      <label style={{ ...chk(!f.hidden), display: 'inline-flex' }}>
+        <input type="checkbox" checked={!f.hidden} onChange={e => setF(p => ({ ...p, hidden: !e.target.checked }))} />
+        Show on the online booking page
+      </label>
+    </SetupModal>
+  )
+}
+
+function AdminServices({ categories, setCategories, allAddons, setAllAddons, staff, setStaff }) {
+  const persist = useCatalogueSaver({ categories, setCategories, allAddons, setAllAddons, staff, setStaff })
+  const [editing, setEditing] = useState(null)   // { svc, catId, couples }
+  const staffName = (id) => staff.find(s => s.id === id)?.name
+  const saveService = async (svc, catId) => {
+    const next = clone(categories)
+    const cat = next.find(c => c.id === catId)
+    const i = cat.services.findIndex(x => x.id === svc.id)
+    if (i >= 0) cat.services[i] = svc
+    else cat.services.push({ ...svc, id: 's' + Date.now().toString(36), ...(cat.couples ? { couples: true } : {}) })
+    await persist({ categories: next })
+  }
+  return (
+    <div>
+      <h2 style={S.adminPageTitle}>Services</h2>
+      <p style={{ color: SAGE, fontSize: 14, marginTop: -8, marginBottom: 18 }}>Click a treatment to change its price, length, description, therapists or add-ons. Changes show on the booking page straight away.</p>
+      {categories.map(cat => (
+        <div key={cat.id} style={S.adminCard}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <h3 style={S.adminCardTitle}>{cat.name}</h3>
+            <button style={S.adminSmBtn} onClick={() => setEditing({ svc: null, catId: cat.id, couples: !!cat.couples })}>+ Add treatment</button>
+          </div>
+          {cat.services.map(svc => (
+            <div key={svc.id} style={{ ...S.adminRow, cursor: 'pointer', opacity: svc.hidden ? 0.5 : 1 }} onClick={() => setEditing({ svc, catId: cat.id, couples: !!cat.couples })}>
+              <div>
+                <span style={{ fontWeight: 600 }}>{svc.name}</span>
+                {svc.couples && <span style={S.adminBadge}>Couples</span>}
+                {svc.hidden && <span style={S.adminBadge}>Hidden online</span>}
+                <div style={{ fontSize: 12, color: SAGE, marginTop: 2 }}>
+                  {LOC_CHOICES.filter(([id]) => (svc.locations || []).includes(id)).map(l => l[1]).join(' & ')} · {(svc.staff || []).map(staffName).filter(Boolean).join(', ')}
+                </div>
+              </div>
+              <span style={S.adminMeta}>{fmt(svc.duration)} · ${svc.price} ›</span>
+            </div>
+          ))}
+        </div>
+      ))}
+      {editing && <ServiceEditor {...editing} staff={staff} allAddons={allAddons} onClose={() => setEditing(null)} onSave={saveService} />}
+    </div>
+  )
+}
+
+function AddonEditor({ addon, categories, onClose, onSave }) {
+  const soloServices = categories.filter(c => !c.couples).flatMap(c => c.services)
+  const [f, setF] = useState(() => ({ name: '', price: '', duration: 15, hidden: false, ...clone(addon || {}) }))
+  const [onServices, setOnServices] = useState(() => addon ? soloServices.filter(s => (s.addons || []).includes(addon.id)).map(s => s.id) : [])
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const up = (k) => (e) => setF(p => ({ ...p, [k]: e.target.value }))
+  const save = async () => {
+    setError('')
+    if (!f.name.trim()) return setError('Please enter a name.')
+    const price = Number(f.price), duration = Number(f.duration)
+    if (!(price >= 0)) return setError('Please enter a price.')
+    if (!(duration >= 0) || duration % 5) return setError('Please enter the extra time in minutes (0 or a multiple of 5).')
+    setSaving(true)
+    try { await onSave({ ...f, name: f.name.trim(), price, duration }, onServices); onClose() }
+    catch (e) { setError(e.message) } finally { setSaving(false) }
+  }
+  return (
+    <SetupModal title={addon ? 'Edit add-on' : 'New add-on'} onClose={onClose} onSave={save} saving={saving} error={error}>
+      <Field label="Name"><input style={S.input} value={f.name} onChange={up('name')} /></Field>
+      <div style={S.formRow}>
+        <Field label="Price ($)"><input style={S.input} inputMode="decimal" value={f.price} onChange={up('price')} /></Field>
+        <Field label="Extra time (minutes)" hint="0 if it doesn't add time."><input style={S.input} inputMode="numeric" value={f.duration} onChange={up('duration')} /></Field>
+      </div>
+      <Field label="Offered with these treatments"><CheckChips options={soloServices.map(s => [s.id, s.name])} value={onServices} onChange={setOnServices} /></Field>
+      <label style={{ ...chk(!f.hidden), display: 'inline-flex' }}>
+        <input type="checkbox" checked={!f.hidden} onChange={e => setF(p => ({ ...p, hidden: !e.target.checked }))} />
+        Show on the online booking page
+      </label>
+    </SetupModal>
+  )
+}
+
+function AdminAddons({ categories, setCategories, allAddons, setAllAddons, staff, setStaff }) {
+  const persist = useCatalogueSaver({ categories, setCategories, allAddons, setAllAddons, staff, setStaff })
+  const [editing, setEditing] = useState(undefined)   // undefined = closed, null = new
+  const saveAddon = async (a, serviceIds) => {
+    const addons = clone(allAddons)
+    const id = a.id || 'ao' + Date.now().toString(36)
+    const i = addons.findIndex(x => x.id === id)
+    if (i >= 0) addons[i] = { ...a, id }
+    else addons.push({ ...a, id })
+    const cats = clone(categories)
+    const want = new Set(serviceIds)
+    cats.filter(c => !c.couples).forEach(c => c.services.forEach(s => {
+      const has = (s.addons || []).includes(id)
+      if (want.has(s.id) && !has) s.addons = [...(s.addons || []), id]
+      if (!want.has(s.id) && has) s.addons = s.addons.filter(x => x !== id)
+    }))
+    await persist({ addons, categories: cats })
+  }
+  return (
+    <div>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+        <h2 style={S.adminPageTitle}>Add-ons</h2>
+        <button style={S.adminSmBtn} onClick={() => setEditing(null)}>+ Add add-on</button>
+      </div>
+      <div style={S.adminCard}>
+        {allAddons.map(a => (
+          <div key={a.id} style={{ ...S.adminRow, cursor: 'pointer', opacity: a.hidden ? 0.5 : 1 }} onClick={() => setEditing(a)}>
+            <span style={{ fontWeight: 600 }}>{a.name}{a.hidden && <span style={S.adminBadge}>Hidden online</span>}</span>
+            <span style={S.adminMeta}>{a.duration > 0 ? `+${fmt(a.duration)} · ` : ''}${a.price} ›</span>
+          </div>
+        ))}
+      </div>
+      {editing !== undefined && <AddonEditor addon={editing} categories={categories} onClose={() => setEditing(undefined)} onSave={saveAddon} />}
+    </div>
+  )
+}
+
+const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+function StaffEditor({ person, categories, onClose, onSave }) {
+  const allServices = categories.flatMap(c => c.services.map(s => ({ ...s, catName: c.name })))
+  const [f, setF] = useState({ name: person.name, role: person.role || '', phone: '', email: '', notes: '' })
+  const [does, setDoes] = useState(() => allServices.filter(s => (s.staff || []).includes(person.id)).map(s => s.id))
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    if (!supabase) return
+    supabase.from('staff_details').select('phone, email, notes').eq('staff_id', person.id).maybeSingle()
+      .then(({ data }) => { if (data) setF(p => ({ ...p, phone: data.phone || '', email: data.email || '', notes: data.notes || '' })) })
+  }, [person.id])
+  const up = (k) => (e) => setF(p => ({ ...p, [k]: e.target.value }))
+  const todayStr = new Date().toLocaleDateString('en-CA')
+  const roster = ROSTER.filter(r => r.staff === person.id && (!r.until || r.until >= todayStr))
+  const save = async () => {
+    setError('')
+    if (!f.name.trim()) return setError('Please enter a name.')
+    if (f.email.trim() && !isEmail(f.email.trim())) return setError('Please check the email address.')
+    setSaving(true)
+    try { await onSave({ ...person, name: f.name.trim(), role: f.role.trim() }, f, does); onClose() }
+    catch (e) { setError(e.message) } finally { setSaving(false) }
+  }
+  return (
+    <SetupModal title={person.name} onClose={onClose} onSave={save} saving={saving} error={error}>
+      <div style={S.formRow}>
+        <Field label="Name"><input style={S.input} value={f.name} onChange={up('name')} /></Field>
+        <Field label="Title" hint="Shown to clients when they choose a therapist."><input style={S.input} value={f.role} onChange={up('role')} /></Field>
+      </div>
+      <div style={S.formRow}>
+        <Field label="Mobile"><input style={S.input} type="tel" value={f.phone} onChange={up('phone')} placeholder="04XX XXX XXX" /></Field>
+        <Field label="Email"><input style={S.input} type="email" value={f.email} onChange={up('email')} /></Field>
+      </div>
+      <Field label="Notes" hint="Private — only seen in admin."><textarea style={{ ...S.input, minHeight: 70, fontFamily: 'inherit' }} value={f.notes} onChange={up('notes')} /></Field>
+      <Field label="Working days">
+        <div style={{ fontSize: 13, color: WALNUT, lineHeight: 1.7 }}>
+          {roster.length ? roster.map((r, i) => (
+            <div key={i}>{r.days.map(d => DAY_NAMES[d]).join(', ')} · {LOC_CHOICES.find(l => l[0] === r.location)?.[1] || ''}{r.fortnightlyFrom ? ' (fortnightly)' : ''}{r.from ? ` from ${r.from}` : ''}{r.until ? ` until ${r.until}` : ''}</div>
+          )) : <span style={{ color: SAGE }}>Not on the roster</span>}
+          <div style={{ fontSize: 12, color: SAGE }}>To change working days, use Days off for one-off changes, or ask Claude to update the roster.</div>
+        </div>
+      </Field>
+      {categories.map(c => (
+        <Field key={c.id} label={`Can do — ${c.name}`}>
+          <CheckChips options={c.services.map(s => [s.id, s.name])} value={does.filter(id => c.services.some(s => s.id === id))}
+            onChange={v => setDoes(d => [...d.filter(id => !c.services.some(s => s.id === id)), ...v])} />
+        </Field>
+      ))}
+    </SetupModal>
+  )
+}
+
+function AdminStaff({ categories, setCategories, allAddons, setAllAddons, staff, setStaff }) {
+  const persist = useCatalogueSaver({ categories, setCategories, allAddons, setAllAddons, staff, setStaff })
+  const [editing, setEditing] = useState(null)
+  const saveStaff = async (person, details, does) => {
+    if (supabase) {
+      const { error } = await supabase.from('staff_details').upsert({ staff_id: person.id, phone: details.phone.trim() || null, email: details.email.trim() || null, notes: details.notes.trim() || null, updated_at: new Date().toISOString() })
+      if (error) throw new Error(error.message.includes('staff_details') ? 'The setup table is missing — run the 2026-12-05 setup SQL in Supabase first.' : error.message)
+    }
+    const want = new Set(does)
+    const cats = clone(categories)
+    cats.forEach(c => c.services.forEach(s => {
+      const has = (s.staff || []).includes(person.id)
+      if (want.has(s.id) && !has) s.staff = [...(s.staff || []), person.id]
+      if (!want.has(s.id) && has) s.staff = s.staff.filter(x => x !== person.id)
+    }))
+    await persist({ categories: cats, staff: staff.map(s => s.id === person.id ? person : s) })
+  }
+  const count = (id) => categories.flatMap(c => c.services).filter(s => (s.staff || []).includes(id)).length
   return (
     <div>
       <h2 style={S.adminPageTitle}>Staff</h2>
       <div style={S.adminCard}>
         {staff.map(s => (
-          <div key={s.id} style={S.adminRow}>
+          <div key={s.id} style={{ ...S.adminRow, cursor: 'pointer' }} onClick={() => setEditing(s)}>
             <div>
               <div style={{ fontWeight: 600 }}>{s.name}</div>
               <div style={S.adminMeta}>{s.role}</div>
             </div>
+            <span style={S.adminMeta}>{count(s.id)} treatments ›</span>
           </div>
         ))}
       </div>
+      {editing && <StaffEditor person={editing} categories={categories} onClose={() => setEditing(null)} onSave={saveStaff} />}
     </div>
   )
 }
