@@ -2171,6 +2171,7 @@ function AdminPanel({ categories, setCategories, allAddons, setAllAddons, staff,
     ['clients', '◯  Clients'],
     ['invoices', '⊘  Invoices'],
     ['giftcards', '❖  Gift cards'],
+    ['reports', '▤  Reports'],
     ['-', 'Setup'],
     ['services', '✦  Services'],
     ['addons', '+  Add-ons'],
@@ -2206,6 +2207,7 @@ function AdminPanel({ categories, setCategories, allAddons, setAllAddons, staff,
         {adminTab === 'settings'      && <AdminSettings settings={settings} setSettings={setSettings} />}
         {adminTab === 'daysoff'       && <AdminDaysOff staff={staff} />}
         {adminTab === 'giftcards'     && <AdminGiftCards />}
+        {adminTab === 'reports'       && <AdminReports staff={staff} />}
       </main>
     </div>
   )
@@ -3333,6 +3335,220 @@ function CheckoutModal({ appt, clientName, onBack, onDone }) {
           </button>
         </div>
       </div>
+    </div>
+  )
+}
+
+// ── Reports ──────────────────────────────────────────────────────────────────
+const PAY_LABELS = { stripe: 'Online card (Stripe)', card: 'Card (EFTPOS)', cash: 'Cash', gift_card: 'Gift card', bank_transfer: 'Bank transfer', credit: 'Deposit / credit (Zenoti)' }
+const ymd = (d) => d.toLocaleDateString('en-CA')
+const rMoney = (n) => `$${Number(n || 0).toLocaleString('en-AU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+
+function rangeFor(preset) {
+  const t = new Date(); const y = t.getFullYear(), m = t.getMonth()
+  const monday = new Date(t); monday.setDate(t.getDate() - ((t.getDay() + 6) % 7))
+  switch (preset) {
+    case 'today': return [ymd(t), ymd(t)]
+    case 'yesterday': { const d = new Date(t); d.setDate(t.getDate() - 1); return [ymd(d), ymd(d)] }
+    case 'week': { const e = new Date(monday); e.setDate(monday.getDate() + 6); return [ymd(monday), ymd(e)] }
+    case 'lastweek': { const s = new Date(monday); s.setDate(monday.getDate() - 7); const e = new Date(monday); e.setDate(monday.getDate() - 1); return [ymd(s), ymd(e)] }
+    case 'month': return [ymd(new Date(y, m, 1)), ymd(new Date(y, m + 1, 0))]
+    case 'lastmonth': return [ymd(new Date(y, m - 1, 1)), ymd(new Date(y, m, 0))]
+    case 'year': return [ymd(new Date(y, 0, 1)), ymd(new Date(y, 11, 31))]
+    default: return null
+  }
+}
+
+async function fetchAll(build) {
+  const out = []
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await build().range(from, from + 999)
+    if (error) throw error
+    out.push(...(data || []))
+    if (!data || data.length < 1000) return out
+  }
+}
+
+function downloadCsv(name, header, rows) {
+  const esc = (v) => { const s = String(v ?? ''); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s }
+  const csv = [header, ...rows].map(r => r.map(esc).join(',')).join('\n')
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }))
+  a.download = name
+  a.click()
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000)
+}
+
+function ReportTable({ title, header, rows, csvName, note }) {
+  return (
+    <div style={S.adminCard}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+        <h3 style={{ ...S.adminCardTitle, margin: 0 }}>{title}</h3>
+        {rows.length > 0 && <button style={S.adminSmBtn} onClick={() => downloadCsv(csvName, header, rows)}>Download (Excel)</button>}
+      </div>
+      {note && <div style={{ fontSize: 12, color: SAGE, marginBottom: 8 }}>{note}</div>}
+      {rows.length === 0 ? <div style={{ fontSize: 14, color: SAGE, padding: '8px 0' }}>Nothing in this period.</div> : (
+        <div style={{ overflowX: 'auto' }}>
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 14, color: WALNUT }}>
+            <thead><tr>{header.map((h, i) => <th key={i} style={{ textAlign: i ? 'right' : 'left', padding: '8px 6px', borderBottom: `1.5px solid ${BORDER}`, fontSize: 12, color: SAGE, fontWeight: 600, whiteSpace: 'nowrap' }}>{h}</th>)}</tr></thead>
+            <tbody>{rows.map((r, k) => (
+              <tr key={k} style={{ fontWeight: r.total ? 700 : 400 }}>{r.map((c, i) => <td key={i} style={{ textAlign: i ? 'right' : 'left', padding: '8px 6px', borderBottom: `1px solid ${BORDER}`, whiteSpace: i ? 'nowrap' : 'normal' }}>{c}</td>)}</tr>
+            ))}</tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function AdminReports({ staff }) {
+  const [preset, setPreset] = useState('month')
+  const [[from, to], setRange] = useState(() => rangeFor('month'))
+  const [loc, setLoc] = useState('all')
+  const [tab, setTab] = useState('summary')
+  const [data, setData] = useState(null)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+
+  const pick = (p) => { setPreset(p); const r = rangeFor(p); if (r) setRange(r) }
+
+  useEffect(() => {
+    if (!supabase || !from || !to || from > to) return
+    let stop = false
+    setLoading(true); setError('')
+    const startISO = new Date(`${from}T00:00:00${melOffset(from)}`).toISOString()
+    const endISO = new Date(`${to}T23:59:59${melOffset(to)}`).toISOString()
+    ;(async () => {
+      try {
+        const appts = (await fetchAll(() => supabase.from('appointments')
+          .select('id, start_time, end_time, duration_mins, staff_id, location_id, total_price, deposit_paid, status, booked_online, client_id, staff_notes, appointment_services(service_name, price)')
+          .gte('start_time', startISO).lte('start_time', endISO).order('start_time')))
+          .filter(a => !isBusy(a))
+        const pays = await fetchAll(() => supabase.from('payments')
+          .select('amount, method, paid_at, invoices(appointment_id, appointments(location_id, staff_id))')
+          .gte('paid_at', startISO).lte('paid_at', endISO))
+        // Returning clients: anyone with an earlier visit
+        const ids = [...new Set(appts.filter(a => a.client_id && !['cancelled'].includes(a.status)).map(a => a.client_id))]
+        const seenBefore = new Set()
+        for (let i = 0; i < ids.length; i += 150) {
+          const { data: prev } = await supabase.from('appointments').select('client_id').in('client_id', ids.slice(i, i + 150)).lt('start_time', startISO).neq('status', 'cancelled')
+          ;(prev || []).forEach(p => seenBefore.add(p.client_id))
+        }
+        const { data: gcs } = await supabase.from('gift_cards').select('remaining, is_active').gt('remaining', 0)
+        if (!stop) setData({ appts, pays, ids, seenBefore, gcs: gcs || [] })
+      } catch (e) { if (!stop) setError(e?.message || 'Could not load the report.') }
+      finally { if (!stop) setLoading(false) }
+    })()
+    return () => { stop = true }
+  }, [from, to])
+
+  const byLoc = (l) => loc === 'all' || l === loc
+  const appts = (data?.appts || []).filter(a => byLoc(a.location_id))
+  const pays = (data?.pays || []).filter(p => byLoc(p.invoices?.appointments?.location_id))
+  const live = appts.filter(a => !['cancelled', 'no_show'].includes(a.status))
+  const cnt = (st) => appts.filter(a => a.status === st).length
+  const value = live.reduce((t, a) => t + Number(a.total_price || 0), 0)
+  const taken = pays.reduce((t, p) => t + Number(p.amount || 0), 0)
+  const owing = live.filter(a => a.status !== 'completed').reduce((t, a) => t + Math.max(0, Number(a.total_price || 0) - Number(a.deposit_paid || 0)), 0)
+  const clientIds = [...new Set(live.filter(a => a.client_id).map(a => a.client_id))]
+  const newClients = clientIds.filter(id => !data?.seenBefore.has(id)).length
+  const gcTotal = (data?.gcs || []).filter(g => g.is_active !== false).reduce((t, g) => t + Number(g.remaining || 0), 0)
+  const fname = (k) => `vihara-${k}-${from}-to-${to}${loc === 'all' ? '' : '-' + (LOC_CHOICES.find(l => l[0] === loc)?.[1] || '')}.csv`
+
+  const tile = (label, val, sub) => (
+    <div style={{ flex: '1 1 160px', background: WHITE, border: `1px solid ${BORDER}`, borderRadius: 10, padding: '14px 16px' }}>
+      <div style={{ fontSize: 12, color: SAGE, textTransform: 'uppercase', letterSpacing: 0.8 }}>{label}</div>
+      <div style={{ fontSize: 24, fontWeight: 700, color: WALNUT, marginTop: 4 }}>{val}</div>
+      {sub && <div style={{ fontSize: 12, color: SAGE, marginTop: 2 }}>{sub}</div>}
+    </div>
+  )
+
+  // Tables
+  const payRows = Object.entries(pays.reduce((m, p) => { const k = p.method || 'other'; m[k] = m[k] || [0, 0]; m[k][0]++; m[k][1] += Number(p.amount); return m }, {}))
+    .sort((a, b) => b[1][1] - a[1][1]).map(([k, [n, amt]]) => [PAY_LABELS[k] || k, n, rMoney(amt)])
+  if (payRows.length) payRows.push(Object.assign(['Total', pays.length, rMoney(taken)], { total: true }))
+
+  const staffRows = staff.map(s => {
+    const mine = appts.filter(a => a.staff_id === s.id)
+    const ok = mine.filter(a => !['cancelled', 'no_show'].includes(a.status))
+    const hrs = ok.reduce((t, a) => t + (Number(a.duration_mins) || 0), 0) / 60
+    const val = ok.reduce((t, a) => t + Number(a.total_price || 0), 0)
+    return [s.name, ok.length, mine.filter(a => a.status === 'completed').length, mine.filter(a => a.status === 'cancelled').length, mine.filter(a => a.status === 'no_show').length, hrs.toFixed(1), rMoney(val), ok.length ? rMoney(val / ok.length) : '—']
+  }).filter(r => r[1] || r[3] || r[4])
+
+  const svcMap = {}
+  live.forEach(a => (a.appointment_services || []).forEach(x => {
+    const k = x.service_name || 'Unknown'
+    svcMap[k] = svcMap[k] || [0, 0]; svcMap[k][0]++; svcMap[k][1] += Number(x.price || 0)
+  }))
+  const svcEntries = Object.entries(svcMap).sort((a, b) => b[1][1] - a[1][1])
+  const svcRows = svcEntries.filter(([k]) => !k.startsWith('Add-on: ')).map(([k, [n, v]]) => [k, n, rMoney(v)])
+  const addonRows = svcEntries.filter(([k]) => k.startsWith('Add-on: ')).map(([k, [n, v]]) => [k.replace('Add-on: ', ''), n, rMoney(v)])
+
+  const dayMap = {}
+  live.forEach(a => { const d = ymd(new Date(a.start_time)); dayMap[d] = dayMap[d] || [0, 0]; dayMap[d][0]++; dayMap[d][1] += Number(a.total_price || 0) })
+  const payDay = {}
+  pays.forEach(p => { const d = ymd(new Date(p.paid_at)); payDay[d] = (payDay[d] || 0) + Number(p.amount) })
+  const dayRows = [...new Set([...Object.keys(dayMap), ...Object.keys(payDay)])].sort().map(d => [
+    new Date(`${d}T12:00:00`).toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' }), dayMap[d]?.[0] || 0, rMoney(dayMap[d]?.[1] || 0), rMoney(payDay[d] || 0)])
+
+  const staffName = (id) => staff.find(s => s.id === id)?.name || ''
+  const apptRows = appts.map(a => {
+    const st = new Date(a.start_time)
+    return [st.toLocaleDateString('en-AU', { day: 'numeric', month: 'short' }) + ' ' + fmtTime(st.getHours(), st.getMinutes()),
+      staffName(a.staff_id), (a.appointment_services || []).map(x => x.service_name).join(', '),
+      { confirmed: 'Confirmed', pencilled: 'Pencilled', completed: 'Completed', cancelled: 'Cancelled', no_show: 'Did not show', pending: 'Check' }[a.status] || a.status,
+      a.booked_online ? 'Online' : 'Staff', rMoney(a.total_price), rMoney(a.deposit_paid)]
+  })
+
+  const tabs = [['summary', 'Summary'], ['payments', 'Payments'], ['staff', 'Staff'], ['services', 'Services'], ['days', 'By day'], ['appointments', 'Appointments list']]
+  const chip = (on) => ({ padding: '7px 12px', borderRadius: 8, border: `1px solid ${on ? WALNUT : BORDER}`, background: on ? WALNUT : WHITE, color: on ? WHITE : WALNUT, cursor: 'pointer', fontSize: 13, fontFamily: 'inherit' })
+
+  return (
+    <div>
+      <h2 style={S.adminPageTitle}>Reports</h2>
+      <div style={{ ...S.adminCard, display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          {[['today', 'Today'], ['yesterday', 'Yesterday'], ['week', 'This week'], ['lastweek', 'Last week'], ['month', 'This month'], ['lastmonth', 'Last month'], ['year', 'This year']].map(([k, l]) =>
+            <button key={k} style={chip(preset === k)} onClick={() => pick(k)}>{l}</button>)}
+        </div>
+        <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', fontSize: 13, color: WALNUT }}>
+          From <input type="date" style={{ ...S.input, width: 160, margin: 0 }} value={from} onChange={e => { setPreset('custom'); setRange([e.target.value, to]) }} />
+          to <input type="date" style={{ ...S.input, width: 160, margin: 0 }} value={to} onChange={e => { setPreset('custom'); setRange([from, e.target.value]) }} />
+          <span style={{ marginLeft: 8 }}>Location</span>
+          {[['all', 'Both'], ...LOC_CHOICES].map(([id, l]) => <button key={id} style={chip(loc === id)} onClick={() => setLoc(id)}>{l}</button>)}
+          {loading && <span style={{ color: SAGE }}>Loading…</span>}
+        </div>
+      </div>
+      {error && <div style={{ color: '#c0392b', fontSize: 13, marginBottom: 12 }}>{error}</div>}
+
+      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', margin: '4px 0 14px' }}>
+        {tabs.map(([k, l]) => <button key={k} style={chip(tab === k)} onClick={() => setTab(k)}>{l}</button>)}
+      </div>
+
+      {data && tab === 'summary' && (<>
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 14 }}>
+          {tile('Appointments', live.length, `${cnt('completed')} completed`)}
+          {tile('Value booked', rMoney(value), live.length ? `${rMoney(value / live.length)} average` : '')}
+          {tile('Payments taken', rMoney(taken), 'in this period, all methods')}
+          {tile('Still to pay', rMoney(owing), 'on upcoming / open bookings')}
+        </div>
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 14 }}>
+          {tile('Clients', clientIds.length, `${newClients} new · ${clientIds.length - newClients} returning`)}
+          {tile('Booked online', live.filter(a => a.booked_online).length, `${live.filter(a => !a.booked_online).length} by staff`)}
+          {tile('Cancelled', cnt('cancelled'), `${cnt('no_show')} did not show`)}
+          {tile('Gift card balance', rMoney(gcTotal), 'owed on all gift cards today')}
+        </div>
+      </>)}
+      {data && tab === 'payments' && <ReportTable title="Payments by method" header={['Method', 'Payments', 'Amount']} rows={payRows} csvName={fname('payments')}
+        note="Money received in this period (by payment date). Online deposits are recorded from 5 Dec 2026; test bookings before then won't show here." />}
+      {data && tab === 'staff' && <ReportTable title="Staff performance" header={['Therapist', 'Appts', 'Completed', 'Cancelled', 'No-shows', 'Hours', 'Value', 'Average']} rows={staffRows} csvName={fname('staff')} />}
+      {data && tab === 'services' && (<>
+        <ReportTable title="Treatments" header={['Treatment', 'Booked', 'Value']} rows={svcRows} csvName={fname('treatments')} />
+        <ReportTable title="Add-ons" header={['Add-on', 'Booked', 'Value']} rows={addonRows} csvName={fname('addons')} />
+      </>)}
+      {data && tab === 'days' && <ReportTable title="By day" header={['Day', 'Appointments', 'Value booked', 'Payments taken']} rows={dayRows} csvName={fname('by-day')} />}
+      {data && tab === 'appointments' && <ReportTable title="Appointments" header={['When', 'Therapist', 'Treatment', 'Status', 'Booked', 'Total', 'Paid']} rows={apptRows} csvName={fname('appointments')} note="Client names aren't included, so this list is safe to share." />}
     </div>
   )
 }

@@ -253,7 +253,7 @@ export async function saveBooking(b, q, { paymentIntentId = null, amountPaid = 0
     return data.id
   }
 
-  const createAppointment = async ({ clientId, staffId, price, paid, notes, piId }) => {
+  const createAppointment = async ({ clientId, staffId, price, paid, notes, piId, cardPaid = 0, giftPaid = 0 }) => {
     const { data: appt, error } = await sb.from('appointments').insert({
       location_id: b.locationId,
       client_id: clientId, staff_id: staffId,
@@ -283,12 +283,21 @@ export async function saveBooking(b, q, { paymentIntentId = null, amountPaid = 0
     const { error: svcErr } = await sb.from('appointment_services').insert(rows)
     if (svcErr) throw svcErr
 
-    const { error: invErr } = await sb.from('invoices').insert({
+    const { data: inv, error: invErr } = await sb.from('invoices').insert({
       appointment_id: appt.id, client_id: clientId,
       subtotal: price, total: price, amount_paid: paid,
       status: paid >= price ? 'paid' : 'unpaid',
-    })
+    }).select('id').single()
     if (invErr) throw invErr
+    // Record the money received so it shows in Reports (card through Stripe, and any gift card)
+    const payRows = [
+      cardPaid > 0 && { invoice_id: inv.id, amount: Math.round(cardPaid * 100) / 100, method: 'stripe', reference: piId ? `Online booking ${piId}` : 'Online booking' },
+      giftPaid > 0 && { invoice_id: inv.id, amount: Math.round(giftPaid * 100) / 100, method: 'gift_card', reference: b.giftCardCode ? `Gift card ${b.giftCardCode}` : 'Gift card' },
+    ].filter(Boolean)
+    if (payRows.length) {
+      const { error: payErr } = await sb.from('payments').insert(payRows)
+      if (payErr) console.error('Could not record payment for reports:', payErr.message)
+    }
     return appt.id
   }
 
@@ -308,10 +317,12 @@ export async function saveBooking(b, q, { paymentIntentId = null, amountPaid = 0
       : null
     const appt1 = await createAppointment({
       clientId: c1, staffId: b.staff1Id, price: priceEach, paid: credited / 2,
+      cardPaid: amountPaid / 2, giftPaid: q.discount / 2,
       notes: b.customer.notes, piId: paymentIntentId,
     })
     await createAppointment({
       clientId: c2, staffId: b.staff2Id, price: priceEach, paid: credited / 2,
+      cardPaid: amountPaid / 2, giftPaid: q.discount / 2,
       notes: b.customer2.firstName
         ? `Couples partner of booking ${refFor(appt1)}`
         : `Couples partner of booking ${refFor(appt1)} (guest of ${b.customer.firstName} ${b.customer.lastName}) — details to be added on arrival`,
@@ -322,6 +333,7 @@ export async function saveBooking(b, q, { paymentIntentId = null, amountPaid = 0
     const c1 = await upsertClient(b.customer)
     const appt = await createAppointment({
       clientId: c1, staffId: b.staff1Id, price: q.total, paid: credited,
+      cardPaid: amountPaid, giftPaid: q.discount,
       notes: b.customer.notes, piId: paymentIntentId,
     })
     ref = refFor(appt)
