@@ -2026,6 +2026,9 @@ function AdminGiftCards() {
   const [showForm, setShowForm] = useState(false)
   const [saving, setSaving] = useState(false)
   const [form, setForm] = useState({ recipient_name: '', recipient_email: '', purchaser_name: '', amount: '', notes: '', expires_at: '' })
+  const [paidBy, setPaidBy] = useState('card')
+  const [saleLoc, setSaleLoc] = useState(LOC_CHOICES[0][0])
+  const [saleErr, setSaleErr] = useState('')
 
   async function getSupabase() {
     return supabase
@@ -2055,6 +2058,19 @@ function AdminGiftCards() {
     if (!sb) { setSaving(false); return }
     const code = generateCode()
     const amt = parseFloat(form.amount)
+    setSaleErr('')
+    // Record the sale as a payment so it shows in Reports and End of day
+    if (paidBy !== 'none') {
+      const { data: inv, error: iErr } = await sb.from('invoices').insert({
+        client_id: null, subtotal: amt, total: amt, amount_paid: amt, status: 'paid', paid_at: new Date().toISOString(),
+        notes: `Gift card sale ${code}${form.purchaser_name ? ' — ' + form.purchaser_name : ''}`,
+      }).select('id').single()
+      if (iErr) { setSaleErr(`Could not save: ${iErr.message}`); setSaving(false); return }
+      const row = { invoice_id: inv.id, amount: amt, method: paidBy, reference: `Gift card sale ${code}`, location_id: saleLoc }
+      let { error: pErr } = await sb.from('payments').insert(row)
+      if (pErr && /location_id/.test(pErr.message)) { delete row.location_id; ({ error: pErr } = await sb.from('payments').insert(row)) }
+      if (pErr) { setSaleErr(`Could not save: ${pErr.message}`); setSaving(false); return }
+    }
     await sb.from('gift_cards').insert({
       code,
       amount: amt,
@@ -2109,6 +2125,21 @@ function AdminGiftCards() {
             <div><label style={{ fontSize: 12, color: '#8A7060', display: 'block', marginBottom: 4 }}>Amount (AUD) *</label>{inp('amount', 'e.g. 252', 'number')}</div>
             <div><label style={{ fontSize: 12, color: '#8A7060', display: 'block', marginBottom: 4 }}>Expiry date</label>{inp('expires_at', '', 'date')}</div>
             <div><label style={{ fontSize: 12, color: '#8A7060', display: 'block', marginBottom: 4 }}>Notes</label>{inp('notes', 'e.g. Christmas gift')}</div>
+          </div>
+          <div style={{ marginTop: 12 }}>
+            <label style={{ fontSize: 12, color: '#8A7060', display: 'block', marginBottom: 6 }}>Paid by *</label>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {[['card', 'Card (EFTPOS)'], ['cash', 'Cash'], ['bank_transfer', 'Bank transfer'], ['none', 'Not paid (complimentary / voucher)']].map(([k, l]) => (
+                <button key={k} onClick={() => setPaidBy(k)} style={{ padding: '7px 12px', borderRadius: 8, border: `1px solid ${paidBy === k ? '#3C2A1E' : '#D4C5B0'}`, background: paidBy === k ? '#3C2A1E' : '#fff', color: paidBy === k ? '#fff' : '#3C2A1E', cursor: 'pointer', fontSize: 13, fontFamily: 'inherit' }}>{l}</button>
+              ))}
+            </div>
+            <label style={{ fontSize: 12, color: '#8A7060', display: 'block', margin: '10px 0 6px' }}>Sold at</label>
+            <div style={{ display: 'flex', gap: 6 }}>
+              {LOC_CHOICES.map(([k, l]) => (
+                <button key={k} onClick={() => setSaleLoc(k)} style={{ padding: '7px 12px', borderRadius: 8, border: `1px solid ${saleLoc === k ? '#3C2A1E' : '#D4C5B0'}`, background: saleLoc === k ? '#3C2A1E' : '#fff', color: saleLoc === k ? '#fff' : '#3C2A1E', cursor: 'pointer', fontSize: 13, fontFamily: 'inherit' }}>{l}</button>
+              ))}
+            </div>
+            {saleErr && <div style={{ color: '#c0392b', fontSize: 13, marginTop: 8 }}>{saleErr}</div>}
           </div>
           <button
             style={{ marginTop: 16, background: '#C4A35A', color: '#FAF6F0', border: 'none', borderRadius: 8, padding: '10px 24px', fontSize: 14, cursor: 'pointer', fontFamily: 'inherit', opacity: saving ? 0.6 : 1 }}
@@ -2171,6 +2202,7 @@ function AdminPanel({ categories, setCategories, allAddons, setAllAddons, staff,
     ['clients', '◯  Clients'],
     ['invoices', '⊘  Invoices'],
     ['giftcards', '❖  Gift cards'],
+    ['endofday', '✓  End of day'],
     ['reports', '▤  Reports'],
     ['-', 'Setup'],
     ['services', '✦  Services'],
@@ -2208,6 +2240,7 @@ function AdminPanel({ categories, setCategories, allAddons, setAllAddons, staff,
         {adminTab === 'daysoff'       && <AdminDaysOff staff={staff} />}
         {adminTab === 'giftcards'     && <AdminGiftCards />}
         {adminTab === 'reports'       && <AdminReports staff={staff} />}
+        {adminTab === 'endofday'      && <AdminEndOfDay staff={staff} />}
       </main>
     </div>
   )
@@ -3251,9 +3284,12 @@ function CheckoutModal({ appt, clientName, onBack, onDone }) {
       if (pays.length) {
         const { error: pErr } = await supabase.from('payments').insert(pays.map(p => ({
           invoice_id: inv.id, amount: p.amount, method: p.method,
-          reference: p.code ? `Gift card ${p.code}` : 'Checkout',
+          reference: p.code ? `Gift card ${p.code}` : 'Checkout', location_id: appt.location_id,
         })))
-        if (pErr) throw pErr
+        if (pErr && /location_id/.test(pErr.message)) {
+          const { error: e2 } = await supabase.from('payments').insert(pays.map(p => ({ invoice_id: inv.id, amount: p.amount, method: p.method, reference: p.code ? `Gift card ${p.code}` : 'Checkout' })))
+          if (e2) throw e2
+        } else if (pErr) throw pErr
       }
       for (const p of pays.filter(x => x.giftId)) {
         const { data: gc } = await supabase.from('gift_cards').select('remaining').eq('id', p.giftId).single()
@@ -3424,9 +3460,7 @@ function AdminReports({ staff }) {
           .select('id, start_time, end_time, duration_mins, staff_id, location_id, total_price, deposit_paid, status, booked_online, client_id, staff_notes, appointment_services(service_name, price)')
           .gte('start_time', startISO).lte('start_time', endISO).order('start_time')))
           .filter(a => !isBusy(a))
-        const pays = await fetchAll(() => supabase.from('payments')
-          .select('amount, method, paid_at, invoices(appointment_id, appointments(location_id, staff_id))')
-          .gte('paid_at', startISO).lte('paid_at', endISO))
+        const pays = await fetchPaymentsBetween(startISO, endISO)
         // Returning clients: anyone with an earlier visit
         const ids = [...new Set(appts.filter(a => a.client_id && !['cancelled'].includes(a.status)).map(a => a.client_id))]
         const seenBefore = new Set()
@@ -3434,8 +3468,8 @@ function AdminReports({ staff }) {
           const { data: prev } = await supabase.from('appointments').select('client_id').in('client_id', ids.slice(i, i + 150)).lt('start_time', startISO).neq('status', 'cancelled')
           ;(prev || []).forEach(p => seenBefore.add(p.client_id))
         }
-        const { data: gcs } = await supabase.from('gift_cards').select('remaining, is_active').gt('remaining', 0)
-        if (!stop) setData({ appts, pays, ids, seenBefore, gcs: gcs || [] })
+        const gcs = await fetchAll(() => supabase.from('gift_cards').select('*').order('code'))
+        if (!stop) setData({ appts, pays, ids, seenBefore, gcs, startISO, endISO })
       } catch (e) { if (!stop) setError(e?.message || 'Could not load the report.') }
       finally { if (!stop) setLoading(false) }
     })()
@@ -3444,7 +3478,7 @@ function AdminReports({ staff }) {
 
   const byLoc = (l) => loc === 'all' || l === loc
   const appts = (data?.appts || []).filter(a => byLoc(a.location_id))
-  const pays = (data?.pays || []).filter(p => byLoc(p.invoices?.appointments?.location_id))
+  const pays = (data?.pays || []).filter(p => byLoc(payLocation(p)))
   const live = appts.filter(a => !['cancelled', 'no_show'].includes(a.status))
   const cnt = (st) => appts.filter(a => a.status === st).length
   const value = live.reduce((t, a) => t + Number(a.total_price || 0), 0)
@@ -3452,7 +3486,6 @@ function AdminReports({ staff }) {
   const owing = live.filter(a => a.status !== 'completed').reduce((t, a) => t + Math.max(0, Number(a.total_price || 0) - Number(a.deposit_paid || 0)), 0)
   const clientIds = [...new Set(live.filter(a => a.client_id).map(a => a.client_id))]
   const newClients = clientIds.filter(id => !data?.seenBefore.has(id)).length
-  const gcTotal = (data?.gcs || []).filter(g => g.is_active !== false).reduce((t, g) => t + Number(g.remaining || 0), 0)
   const fname = (k) => `vihara-${k}-${from}-to-${to}${loc === 'all' ? '' : '-' + (LOC_CHOICES.find(l => l[0] === loc)?.[1] || '')}.csv`
 
   const tile = (label, val, sub) => (
@@ -3501,7 +3534,31 @@ function AdminReports({ staff }) {
       a.booked_online ? 'Online' : 'Staff', rMoney(a.total_price), rMoney(a.deposit_paid)]
   })
 
-  const tabs = [['summary', 'Summary'], ['payments', 'Payments'], ['staff', 'Staff'], ['services', 'Services'], ['days', 'By day'], ['appointments', 'Appointments list']]
+  // Gift cards
+  const allGcs = data?.gcs || []
+  const isImported = (g) => /^(Imported from Zenoti|Zenoti prepaid card)/.test(g.notes || '')
+  const soldGcs = allGcs.filter(g => !isImported(g) && g.created_at && g.created_at >= (data?.startISO || '') && g.created_at <= (data?.endISO || ''))
+    .sort((a, b) => a.created_at.localeCompare(b.created_at))
+  const soldValue = soldGcs.reduce((t, g) => t + Number(g.amount || 0), 0)
+  const redeemed = pays.filter(p => p.method === 'gift_card')
+  const redeemedValue = redeemed.reduce((t, p) => t + Number(p.amount || 0), 0)
+  const todayStr = ymd(new Date())
+  const in60 = (() => { const d = new Date(); d.setDate(d.getDate() + 60); return ymd(d) })()
+  const openGcs = allGcs.filter(g => g.is_active !== false && Number(g.remaining) > 0 && !(g.expires_at && g.expires_at.slice(0, 10) < todayStr))
+  const expiringGcs = openGcs.filter(g => g.expires_at && g.expires_at.slice(0, 10) <= in60)
+  const expiredGcs = allGcs.filter(g => Number(g.remaining) > 0 && g.expires_at && g.expires_at.slice(0, 10) < todayStr)
+  const gcSum = (list) => list.reduce((t, g) => t + Number(g.remaining || 0), 0)
+  const gcDate = (d) => d ? new Date(d).toLocaleDateString('en-AU', { day: 'numeric', month: 'short', year: 'numeric' }) : '—'
+  const gcKind = (g) => /^Zenoti prepaid card/.test(g.notes || '') ? 'Credit (Zenoti)' : isImported(g) ? 'Gift card (Zenoti)' : 'Gift card'
+  const soldRows = soldGcs.map(g => [gcDate(g.created_at), g.code, g.purchaser_name || '—', g.recipient_name || '—', rMoney(g.amount), rMoney(g.remaining)])
+  if (soldRows.length) soldRows.push(Object.assign(['Total', `${soldGcs.length} cards`, '', '', rMoney(soldValue), rMoney(gcSum(soldGcs))], { total: true }))
+  const redeemRows = redeemed.slice().sort((a, b) => (a.paid_at || '').localeCompare(b.paid_at || '')).map(p => [gcDate(p.paid_at), (p.reference || 'Gift card').replace(/^Gift card /, ''), rMoney(p.amount)])
+  if (redeemRows.length) redeemRows.push(Object.assign(['Total', `${redeemed.length} uses`, rMoney(redeemedValue)], { total: true }))
+  const balanceRows = openGcs.slice().sort((a, b) => (a.expires_at || '9999').localeCompare(b.expires_at || '9999'))
+    .map(g => [g.code, g.recipient_name || g.purchaser_name || '—', gcKind(g), rMoney(g.amount), rMoney(g.remaining), g.expires_at ? gcDate(g.expires_at) : 'No expiry'])
+  if (balanceRows.length) balanceRows.push(Object.assign(['Total', `${openGcs.length} cards`, '', '', rMoney(gcSum(openGcs)), ''], { total: true }))
+
+  const tabs = [['summary', 'Summary'], ['payments', 'Payments'], ['giftcards', 'Gift cards'], ['staff', 'Staff'], ['services', 'Services'], ['days', 'By day'], ['appointments', 'Appointments list']]
   const chip = (on) => ({ padding: '7px 12px', borderRadius: 8, border: `1px solid ${on ? WALNUT : BORDER}`, background: on ? WALNUT : WHITE, color: on ? WHITE : WALNUT, cursor: 'pointer', fontSize: 13, fontFamily: 'inherit' })
 
   return (
@@ -3537,8 +3594,23 @@ function AdminReports({ staff }) {
           {tile('Clients', clientIds.length, `${newClients} new · ${clientIds.length - newClients} returning`)}
           {tile('Booked online', live.filter(a => a.booked_online).length, `${live.filter(a => !a.booked_online).length} by staff`)}
           {tile('Cancelled', cnt('cancelled'), `${cnt('no_show')} did not show`)}
-          {tile('Gift card balance', rMoney(gcTotal), 'owed on all gift cards today')}
+          {tile('Gift cards', rMoney(soldValue), `sold · ${rMoney(redeemedValue)} redeemed · ${rMoney(gcSum(openGcs))} outstanding`)}
         </div>
+      </>)}
+      {data && tab === 'giftcards' && (<>
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 14 }}>
+          {tile('Sold', rMoney(soldValue), `${soldGcs.length} gift cards in this period`)}
+          {tile('Redeemed', rMoney(redeemedValue), `${redeemed.length} uses in this period`)}
+          {tile('Outstanding today', rMoney(gcSum(openGcs)), `${openGcs.length} cards with money left`)}
+          {tile('Expiring in 60 days', rMoney(gcSum(expiringGcs)), `${expiringGcs.length} cards`)}
+        </div>
+        <ReportTable title="Gift cards sold" header={['Date', 'Code', 'Bought by', 'For', 'Value', 'Left']} rows={soldRows} csvName={fname('gift-cards-sold')}
+          note="Gift cards created in the new system in this period. Cards brought across from Zenoti count in the balance below, not as sales." />
+        <ReportTable title="Gift cards redeemed" header={['Date', 'Card', 'Amount used']} rows={redeemRows} csvName={fname('gift-cards-redeemed')}
+          note={loc === 'all' ? 'Gift card payments at checkout and on online bookings.' : 'Gift card payments on bookings at this location.'} />
+        <ReportTable title="Outstanding balances (today)" header={['Code', 'Holder', 'Type', 'Value', 'Left', 'Expires']} rows={balanceRows} csvName={`vihara-gift-card-balances-${todayStr}.csv`}
+          note="Every gift card and credit with money still on it, soonest expiry first. This is your gift card liability — it doesn't change with the dates or location chosen above." />
+        {expiredGcs.length > 0 && <div style={{ fontSize: 13, color: SAGE, margin: '-6px 0 14px' }}>{expiredGcs.length} expired cards still have {rMoney(gcSum(expiredGcs))} on them (not counted above).</div>}
       </>)}
       {data && tab === 'payments' && <ReportTable title="Payments by method" header={['Method', 'Payments', 'Amount']} rows={payRows} csvName={fname('payments')}
         note="Money received in this period (by payment date). Online deposits are recorded from 5 Dec 2026; test bookings before then won't show here." />}
@@ -3549,6 +3621,171 @@ function AdminReports({ staff }) {
       </>)}
       {data && tab === 'days' && <ReportTable title="By day" header={['Day', 'Appointments', 'Value booked', 'Payments taken']} rows={dayRows} csvName={fname('by-day')} />}
       {data && tab === 'appointments' && <ReportTable title="Appointments" header={['When', 'Therapist', 'Treatment', 'Status', 'Booked', 'Total', 'Paid']} rows={apptRows} csvName={fname('appointments')} note="Client names aren't included, so this list is safe to share." />}
+    </div>
+  )
+}
+
+// ── End of day (balance the EFTPOS machine and cash drawer) ───────────────────
+async function fetchPaymentsBetween(startISO, endISO) {
+  const sel = 'amount, method, reference, paid_at, location_id, invoices(notes, appointment_id, clients(first_name, last_name), appointments(location_id, start_time))'
+  try {
+    return await fetchAll(() => supabase.from('payments').select(sel).gte('paid_at', startISO).lte('paid_at', endISO).order('paid_at'))
+  } catch (e) {
+    if (!/location_id/.test(e?.message || '')) throw e
+    // Before the end-of-day database update has been run
+    return await fetchAll(() => supabase.from('payments').select(sel.replace('location_id, ', '')).gte('paid_at', startISO).lte('paid_at', endISO).order('paid_at'))
+  }
+}
+const payLocation = (p) => p.location_id || p.invoices?.appointments?.location_id || null
+
+function AdminEndOfDay({ staff }) {
+  const [date, setDate] = useState(() => ymd(new Date()))
+  const [loc, setLoc] = useState(() => { try { return localStorage.getItem('vihara-eod-loc') || LOC_CHOICES[0][0] } catch { return LOC_CHOICES[0][0] } })
+  const [pays, setPays] = useState([])
+  const [open, setOpen] = useState([])        // appointments not checked out yet
+  const [existing, setExisting] = useState(null)
+  const [history, setHistory] = useState([])
+  const [eftpos, setEftpos] = useState('')
+  const [cashFloat, setCashFloat] = useState(() => { try { return localStorage.getItem('vihara-eod-float') || '' } catch { return '' } })
+  const [cashCounted, setCashCounted] = useState('')
+  const [notes, setNotes] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [msg, setMsg] = useState('')
+  const [err, setErr] = useState('')
+
+  const load = async () => {
+    if (!supabase) return
+    setLoading(true); setErr(''); setMsg('')
+    try { localStorage.setItem('vihara-eod-loc', loc) } catch {}
+    const startISO = new Date(`${date}T00:00:00${melOffset(date)}`).toISOString()
+    const endISO = new Date(`${date}T23:59:59${melOffset(date)}`).toISOString()
+    try {
+      const all = await fetchPaymentsBetween(startISO, endISO)
+      // Payments with no location (e.g. older gift card sales) are shown under both locations
+      setPays(all.filter(p => { const l = payLocation(p); return !l || l === loc }))
+      const { data: appts } = await supabase.from('appointments')
+        .select('id, start_time, status, client_id, staff_id, staff_notes, total_price, deposit_paid, clients(first_name, last_name)')
+        .eq('location_id', loc).gte('start_time', startISO).lte('start_time', endISO).order('start_time')
+      setOpen((appts || []).filter(a => !isBusy(a) && !['completed', 'cancelled', 'no_show'].includes(a.status)))
+      const { data: closes, error: cErr } = await supabase.from('day_closes').select('*').eq('location_id', loc).order('close_date', { ascending: false }).limit(14)
+      if (cErr && /day_closes/.test(cErr.message)) setErr('The end-of-day table is missing — run the 2026-12-05 end-of-day SQL in Supabase first.')
+      const mine = (closes || []).find(c => c.close_date === date) || null
+      setHistory(closes || []); setExisting(mine)
+      setEftpos(mine?.counted?.card != null ? String(mine.counted.card) : '')
+      setCashCounted(mine?.counted?.cash_in_drawer != null ? String(mine.counted.cash_in_drawer) : '')
+      if (mine?.cash_float != null) setCashFloat(String(mine.cash_float))
+      setNotes(mine?.notes || '')
+    } catch (e) { setErr(e?.message || 'Could not load the day.') }
+    finally { setLoading(false) }
+  }
+  useEffect(() => { load() }, [date, loc])
+
+  const sum = (m) => Math.round(pays.filter(p => p.method === m).reduce((t, p) => t + Number(p.amount || 0), 0) * 100) / 100
+  const exp = { card: sum('card'), cash: sum('cash'), bank_transfer: sum('bank_transfer'), gift_card: sum('gift_card'), stripe: sum('stripe') }
+  const num = (v) => v === '' || v == null ? null : Math.round(Number(v) * 100) / 100
+  const cashTaken = num(cashCounted) == null ? null : Math.round((num(cashCounted) - (num(cashFloat) || 0)) * 100) / 100
+  const diff = (counted, expected) => counted == null ? null : Math.round((counted - expected) * 100) / 100
+  const dCard = diff(num(eftpos), exp.card), dCash = diff(cashTaken, exp.cash)
+  const showDiff = (d) => d == null ? <span style={{ color: SAGE }}>—</span>
+    : Math.abs(d) < 0.005 ? <span style={{ color: '#2e7d4f', fontWeight: 700 }}>✓ Balanced</span>
+    : <span style={{ color: '#c0392b', fontWeight: 700 }}>{d > 0 ? 'Over' : 'Short'} {rMoney(Math.abs(d))}</span>
+
+  const save = async () => {
+    setErr(''); setMsg('')
+    if (num(eftpos) == null || num(cashCounted) == null) { setErr('Please enter the EFTPOS total and the cash counted (0 if none).'); return }
+    if ((dCard && Math.abs(dCard) >= 0.005 || dCash && Math.abs(dCash) >= 0.005) && !notes.trim()) { setErr("It doesn't balance — please add a note explaining the difference."); return }
+    setSaving(true)
+    try {
+      try { localStorage.setItem('vihara-eod-float', cashFloat) } catch {}
+      const { data: u } = await supabase.auth.getUser()
+      const row = {
+        close_date: date, location_id: loc, expected: exp,
+        counted: { card: num(eftpos), cash_in_drawer: num(cashCounted), cash_taken: cashTaken, card_difference: dCard, cash_difference: dCash },
+        cash_float: num(cashFloat), notes: notes.trim() || null, closed_by: u?.user?.email || null, created_at: new Date().toISOString(),
+      }
+      const { error } = await supabase.from('day_closes').upsert(row, { onConflict: 'close_date,location_id' })
+      if (error) throw new Error(/day_closes/.test(error.message) ? 'The end-of-day table is missing — run the 2026-12-05 end-of-day SQL in Supabase first.' : error.message)
+      setMsg('Saved. The day is balanced and recorded.')
+      load()
+    } catch (e) { setErr(e.message) }
+    finally { setSaving(false) }
+  }
+
+  const who = (p) => {
+    const c = p.invoices?.clients
+    return c ? `${c.first_name || ''} ${c.last_name || ''}`.trim() : (p.invoices?.notes || p.reference || '—')
+  }
+  const cell = { padding: '10px 8px', borderBottom: `1px solid ${BORDER}`, fontSize: 14, color: WALNUT }
+  const numIn = (v, set, ph) => <input style={{ ...S.input, width: 130, margin: 0, textAlign: 'right' }} inputMode="decimal" value={v} onChange={e => set(e.target.value)} placeholder={ph} />
+  const chip = (on) => ({ padding: '7px 12px', borderRadius: 8, border: `1px solid ${on ? WALNUT : BORDER}`, background: on ? WALNUT : WHITE, color: on ? WHITE : WALNUT, cursor: 'pointer', fontSize: 13, fontFamily: 'inherit' })
+
+  return (
+    <div>
+      <h2 style={S.adminPageTitle}>End of day</h2>
+      <div style={{ ...S.adminCard, display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+        <input type="date" style={{ ...S.input, width: 170, margin: 0 }} value={date} onChange={e => e.target.value && setDate(e.target.value)} />
+        {LOC_CHOICES.map(([id, l]) => <button key={id} style={chip(loc === id)} onClick={() => setLoc(id)}>{l}</button>)}
+        {loading && <span style={{ color: SAGE, fontSize: 13 }}>Loading…</span>}
+        {existing && <span style={{ marginLeft: 'auto', fontSize: 13, color: '#2e7d4f' }}>✓ Closed{existing.closed_by ? ` by ${existing.closed_by}` : ''} {new Date(existing.created_at).toLocaleTimeString('en-AU', { hour: 'numeric', minute: '2-digit' })}</span>}
+      </div>
+
+      {open.length > 0 && (
+        <div style={{ ...S.adminCard, borderColor: GOLD, background: CREAM }}>
+          <div style={{ fontWeight: 700, color: WALNUT, marginBottom: 6 }}>⚠ {open.length} appointment{open.length > 1 ? 's' : ''} not checked out yet</div>
+          <div style={{ fontSize: 13, color: WALNUT, lineHeight: 1.7 }}>
+            {open.map(a => { const t = new Date(a.start_time); const c = a.clients; return (
+              <div key={a.id}>{fmtTime(t.getHours(), t.getMinutes())} · {c ? `${c.first_name} ${c.last_name || ''}` : 'Guest'} · {staff.find(s => s.id === a.staff_id)?.name || ''} · to pay {rMoney(Math.max(0, Number(a.total_price) - Number(a.deposit_paid)))}</div>
+            ) })}
+          </div>
+          <div style={{ fontSize: 12, color: SAGE, marginTop: 6 }}>Check these out on the calendar first (or mark Did not show), otherwise their payments won't be in the totals below.</div>
+        </div>
+      )}
+
+      <div style={S.adminCard}>
+        <h3 style={S.adminCardTitle}>Balance the till</h3>
+        <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+          <thead><tr>{['', 'System says', 'You counted', ''].map((h, i) => <th key={i} style={{ ...cell, fontSize: 12, color: SAGE, fontWeight: 600, textAlign: i ? 'right' : 'left' }}>{h}</th>)}</tr></thead>
+          <tbody>
+            <tr>
+              <td style={cell}><b>EFTPOS</b><div style={{ fontSize: 12, color: SAGE }}>Total from the machine's end-of-day (settlement) printout</div></td>
+              <td style={{ ...cell, textAlign: 'right' }}>{rMoney(exp.card)}</td>
+              <td style={{ ...cell, textAlign: 'right' }}>{numIn(eftpos, setEftpos, '0.00')}</td>
+              <td style={{ ...cell, textAlign: 'right', width: 150 }}>{showDiff(dCard)}</td>
+            </tr>
+            <tr>
+              <td style={cell}><b>Cash</b><div style={{ fontSize: 12, color: SAGE }}>Count everything in the drawer, then take off the float</div>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 6, fontSize: 13 }}>Float {numIn(cashFloat, setCashFloat, '0.00')}</div></td>
+              <td style={{ ...cell, textAlign: 'right' }}>{rMoney(exp.cash)}</td>
+              <td style={{ ...cell, textAlign: 'right' }}>{numIn(cashCounted, setCashCounted, 'in drawer')}
+                {cashTaken != null && <div style={{ fontSize: 12, color: SAGE, marginTop: 4 }}>Cash taken {rMoney(cashTaken)}</div>}</td>
+              <td style={{ ...cell, textAlign: 'right' }}>{showDiff(dCash)}</td>
+            </tr>
+            <tr><td style={cell}>Bank transfers<div style={{ fontSize: 12, color: SAGE }}>Check these arrive in the bank</div></td><td style={{ ...cell, textAlign: 'right' }}>{rMoney(exp.bank_transfer)}</td><td style={cell} /><td style={cell} /></tr>
+            <tr><td style={cell}>Gift cards used<div style={{ fontSize: 12, color: SAGE }}>Not in the till — for information</div></td><td style={{ ...cell, textAlign: 'right' }}>{rMoney(exp.gift_card)}</td><td style={cell} /><td style={cell} /></tr>
+            <tr><td style={cell}>Online deposits (Stripe)<div style={{ fontSize: 12, color: SAGE }}>Paid online — go straight to the bank</div></td><td style={{ ...cell, textAlign: 'right' }}>{rMoney(exp.stripe)}</td><td style={cell} /><td style={cell} /></tr>
+            <tr style={{ fontWeight: 700 }}><td style={cell}>All payments recorded today</td><td style={{ ...cell, textAlign: 'right' }}>{rMoney(exp.card + exp.cash + exp.bank_transfer + exp.gift_card + exp.stripe)}</td><td style={cell} /><td style={cell} /></tr>
+          </tbody>
+        </table>
+        <div style={{ ...S.formField, marginTop: 14 }}>
+          <label style={S.fieldLabel}>Notes {(dCard || dCash) ? '(required — explain any difference)' : ''}</label>
+          <textarea style={{ ...S.input, minHeight: 60, fontFamily: 'inherit' }} value={notes} onChange={e => setNotes(e.target.value)} placeholder="e.g. $20 short — gave change from float; EFTPOS refund for Jane" />
+        </div>
+        {err && <div style={{ color: '#c0392b', fontSize: 13, marginTop: 8 }}>{err}</div>}
+        {msg && <div style={{ color: '#2e7d4f', fontSize: 13, marginTop: 8 }}>{msg}</div>}
+        <button style={{ ...S.primaryBtn, marginTop: 12, opacity: saving ? 0.7 : 1 }} onClick={save} disabled={saving}>{saving ? 'Saving…' : existing ? 'Update end of day' : 'Close the day'}</button>
+      </div>
+
+      <ReportTable title="Every payment today" header={['Time', 'Client / item', 'Method', 'Amount']}
+        rows={pays.map(p => { const t = new Date(p.paid_at); return [fmtTime(t.getHours(), t.getMinutes()), who(p), PAY_LABELS[p.method] || p.method, rMoney(p.amount)] })}
+        csvName={`vihara-payments-${date}.csv`} note="Use this to tick off EFTPOS receipts if the machine doesn't match." />
+
+      <ReportTable title="Recent end-of-day counts" header={['Date', 'EFTPOS', 'Cash taken', 'EFTPOS diff', 'Cash diff', 'Closed by', 'Notes']}
+        rows={history.map(c => [new Date(`${c.close_date}T12:00:00`).toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' }),
+          rMoney(c.counted?.card), rMoney(c.counted?.cash_taken),
+          c.counted?.card_difference ? rMoney(c.counted.card_difference) : '✓', c.counted?.cash_difference ? rMoney(c.counted.cash_difference) : '✓',
+          c.closed_by || '', c.notes || ''])}
+        csvName={`vihara-end-of-day-history.csv`} />
     </div>
   )
 }

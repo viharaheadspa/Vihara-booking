@@ -291,11 +291,14 @@ export async function saveBooking(b, q, { paymentIntentId = null, amountPaid = 0
     if (invErr) throw invErr
     // Record the money received so it shows in Reports (card through Stripe, and any gift card)
     const payRows = [
-      cardPaid > 0 && { invoice_id: inv.id, amount: Math.round(cardPaid * 100) / 100, method: 'stripe', reference: piId ? `Online booking ${piId}` : 'Online booking' },
-      giftPaid > 0 && { invoice_id: inv.id, amount: Math.round(giftPaid * 100) / 100, method: 'gift_card', reference: b.giftCardCode ? `Gift card ${b.giftCardCode}` : 'Gift card' },
+      cardPaid > 0 && { invoice_id: inv.id, amount: Math.round(cardPaid * 100) / 100, method: 'stripe', reference: piId ? `Online booking ${piId}` : 'Online booking', location_id: b.locationId },
+      giftPaid > 0 && { invoice_id: inv.id, amount: Math.round(giftPaid * 100) / 100, method: 'gift_card', reference: b.giftCardCode ? `Gift card ${b.giftCardCode}` : 'Gift card', location_id: b.locationId },
     ].filter(Boolean)
     if (payRows.length) {
-      const { error: payErr } = await sb.from('payments').insert(payRows)
+      let { error: payErr } = await sb.from('payments').insert(payRows)
+      if (payErr && /location_id/.test(payErr.message)) {
+        ({ error: payErr } = await sb.from('payments').insert(payRows.map(({ location_id, ...r }) => r)))
+      }
       if (payErr) console.error('Could not record payment for reports:', payErr.message)
     }
     return appt.id
