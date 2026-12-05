@@ -2210,10 +2210,21 @@ function AdminCalendar({ staff, categories, allAddons }) {
   const [slotMenu, setSlotMenu] = useState(null)     // { date, hour, minute, staffId, x, y }
   const [busyModal, setBusyModal] = useState(null)   // { date, hour, minute, staffId } or { appt }
 
-  const SLOT_H = 48   // px per 15-min block
-  const HOUR_H = SLOT_H * 4
   const START_H = 8
   const END_H = 20
+  // Zoom: 'day' fits the whole day on screen, 'medium' and 'large' are taller
+  const [zoom, setZoomState] = useState(() => { try { return localStorage.getItem('vihara-cal-zoom') || 'day' } catch { return 'day' } })
+  const setZoom = (z) => { setZoomState(z); try { localStorage.setItem('vihara-cal-zoom', z) } catch {} }
+  const [winH, setWinH] = useState(typeof window !== 'undefined' ? window.innerHeight : 900)
+  useEffect(() => {
+    const onResize = () => setWinH(window.innerHeight)
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+  const slots = (END_H - START_H) * 4
+  const SLOT_H = zoom === 'large' ? 48 : zoom === 'medium' ? 28 : Math.max(10, Math.floor((winH - 230) / slots))   // px per 15-min block
+  const HOUR_H = SLOT_H * 4
+  const compact = zoom === 'day'
   const hours = Array.from({ length: END_H - START_H }, (_, i) => START_H + i)
 
   const dateStr = viewDate.toLocaleDateString('en-CA')
@@ -2235,7 +2246,7 @@ function AdminCalendar({ staff, categories, allAddons }) {
     const s = new Date(a.start_time)
     return Math.max(0, ((s.getHours() - START_H) * 60 + s.getMinutes()) / 15 * SLOT_H)
   }
-  const apptHeight = (a) => Math.max((a.duration_mins || 60) / 15 * SLOT_H - 3, 24)
+  const apptHeight = (a) => Math.max((a.duration_mins || 60) / 15 * SLOT_H - 2, compact ? 14 : 24)
 
   const STAFF_COLORS = ['#E8D5F5', '#D5E8F5', '#D5F5E8', '#F5F5D5']
   const STAFF_BORDER = ['#C9A8E8', '#A8C9E8', '#A8E8C9', '#E8E8A8']
@@ -2251,7 +2262,14 @@ function AdminCalendar({ staff, categories, allAddons }) {
           {viewDate.toLocaleDateString('en-AU', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}
         </span>
         {loading && <span style={{ fontSize: 12, color: SAGE }}>Loading…</span>}
-        <button style={{ ...S.primaryBtn, marginLeft: 'auto', padding: '8px 18px', fontSize: 13 }}
+        <div style={{ display: 'flex', border: `1px solid ${BORDER}`, borderRadius: 8, overflow: 'hidden', marginLeft: 'auto' }}>
+          {[['day', 'Whole day'], ['medium', 'Medium'], ['large', 'Large']].map(([z, label]) => (
+            <button key={z} onClick={() => setZoom(z)}
+              style={{ padding: '6px 12px', fontSize: 12, border: 'none', cursor: 'pointer', fontFamily: 'inherit',
+                background: zoom === z ? WALNUT : WHITE, color: zoom === z ? WHITE : WALNUT }}>{label}</button>
+          ))}
+        </div>
+        <button style={{ ...S.primaryBtn, padding: '8px 18px', fontSize: 13 }}
           onClick={() => setModal({ date: viewDate, hour: 10, minute: 0, staffId: staff[0]?.id })}>
           + New appointment
         </button>
@@ -2260,10 +2278,10 @@ function AdminCalendar({ staff, categories, allAddons }) {
       {/* Calendar */}
       <div style={{ background: WHITE, borderRadius: 10, border: `1px solid ${BORDER}`, overflowX: 'auto' }}>
         {/* Staff header */}
-        <div style={{ display: 'grid', gridTemplateColumns: `64px repeat(${staff.length}, minmax(160px, 1fr))`, borderBottom: `2px solid ${BORDER}`, position: 'sticky', top: 0, background: WHITE, zIndex: 10 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: `${compact ? 48 : 64}px repeat(${staff.length}, minmax(${compact ? 90 : 160}px, 1fr))`, borderBottom: `2px solid ${BORDER}`, position: 'sticky', top: 0, background: WHITE, zIndex: 10 }}>
           <div style={{ borderRight: `1px solid ${BORDER}` }} />
           {staff.map((s, i) => (
-            <div key={s.id} style={{ padding: '14px 16px', fontSize: 14, fontWeight: 700, color: WALNUT, borderLeft: `1px solid ${BORDER}`, textAlign: 'center', background: STAFF_COLORS[i % STAFF_COLORS.length] + '88' }}>
+            <div key={s.id} style={{ padding: compact ? '6px 6px' : '14px 16px', fontSize: compact ? 13 : 14, fontWeight: 700, color: WALNUT, borderLeft: `1px solid ${BORDER}`, textAlign: 'center', background: STAFF_COLORS[i % STAFF_COLORS.length] + '88' }}>
               {s.name}
               <div style={{ fontSize: 11, fontWeight: 400, color: SAGE, marginTop: 2 }}>{s.role?.split('&')[0]?.trim()}</div>
             </div>
@@ -2271,7 +2289,7 @@ function AdminCalendar({ staff, categories, allAddons }) {
         </div>
 
         {/* Time + columns */}
-        <div style={{ display: 'grid', gridTemplateColumns: `64px repeat(${staff.length}, minmax(160px, 1fr))`, maxHeight: '75vh', overflowY: 'auto' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: `${compact ? 48 : 64}px repeat(${staff.length}, minmax(${compact ? 90 : 160}px, 1fr))`, maxHeight: compact ? 'none' : '75vh', overflowY: compact ? 'visible' : 'auto' }}>
           {/* Time gutter */}
           <div style={{ borderRight: `1px solid ${BORDER}` }}>
             {hours.map(h => (
@@ -2320,14 +2338,14 @@ function AdminCalendar({ staff, categories, allAddons }) {
                 const isCancelled = a.status === 'cancelled' || a.status === 'no_show'
                 return (
                   <div key={a.id} onClick={() => setSelectedAppt(a)}
-                    style={{ position: 'absolute', top, left: 4, right: 4, height, background: isCancelled ? '#F5F5F5' : STAFF_COLORS[colIdx % STAFF_COLORS.length], borderRadius: 7, padding: '5px 8px', cursor: 'pointer', overflow: 'hidden', border: `1.5px solid ${isCancelled ? BORDER : STAFF_BORDER[colIdx % STAFF_BORDER.length]}`, zIndex: 2, boxSizing: 'border-box', opacity: isCancelled ? 0.5 : 1 }}>
+                    style={{ position: 'absolute', top, left: 3, right: 3, height, background: isCancelled ? '#F5F5F5' : STAFF_COLORS[colIdx % STAFF_COLORS.length], borderRadius: 7, padding: compact ? '2px 6px' : '5px 8px', cursor: 'pointer', overflow: 'hidden', border: `1.5px solid ${isCancelled ? BORDER : STAFF_BORDER[colIdx % STAFF_BORDER.length]}`, zIndex: 2, boxSizing: 'border-box', opacity: isCancelled ? 0.5 : 1 }}>
                     <div style={{ fontSize: 12, fontWeight: 700, color: WALNUT, lineHeight: 1.2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                       {client ? `${client.first_name} ${client.last_name || ''}` : /Couples partner/.test(`${a.notes || ''} ${a.staff_notes || ''}`) ? 'Guest 2 — add details' : 'Guest'}
                       <span style={{ fontWeight: 400, color: SAGE, marginLeft: 6 }} title={[a.booked_online ? 'Booked online' : '', Number(a.deposit_paid) > 0 ? 'Deposit paid' : '', (a.staff_notes || '').includes('CHECK:') ? 'Needs checking' : ''].filter(Boolean).join(' · ')}>
                         {a.booked_online ? '☁' : ''}{Number(a.deposit_paid) > 0 ? ' $' : ''}{(a.staff_notes || '').includes('CHECK:') ? ' ⚠' : ''}
                       </span>
                     </div>
-                    {height > 38 && <div style={{ fontSize: 11, color: '#555', marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{svc?.service_name}</div>}
+                    {height > (compact ? 30 : 38) && <div style={{ fontSize: 11, color: '#555', marginTop: compact ? 0 : 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{svc?.service_name}</div>}
                     {height > 58 && <div style={{ fontSize: 11, color: GOLD, fontWeight: 600, marginTop: 2 }}>${a.total_price}</div>}
                   </div>
                 )
