@@ -2185,6 +2185,9 @@ function AdminPanel({ categories, setCategories, allAddons, setAllAddons, staff,
 }
 
 // ── Admin Calendar (Timely-style) ─────────────────────────────────────────────
+const BUSY_TAG = '[Busy time]'
+const isBusy = (a) => !a.client_id && (a.staff_notes || '').startsWith(BUSY_TAG)
+
 function AdminCalendar({ staff, categories, allAddons }) {
   const allServices = categories?.flatMap(c => c.services.filter(s => !s.couples)) || []
   const [viewDate, setViewDate] = useState(new Date())
@@ -2192,6 +2195,8 @@ function AdminCalendar({ staff, categories, allAddons }) {
   const [loading, setLoading] = useState(false)
   const [modal, setModal] = useState(null)       // { date, hour, minute, staffId }
   const [selectedAppt, setSelectedAppt] = useState(null)
+  const [slotMenu, setSlotMenu] = useState(null)     // { date, hour, minute, staffId, x, y }
+  const [busyModal, setBusyModal] = useState(null)   // { date, hour, minute, staffId } or { appt }
 
   const SLOT_H = 48   // px per 15-min block
   const HOUR_H = SLOT_H * 4
@@ -2207,7 +2212,7 @@ function AdminCalendar({ staff, categories, allAddons }) {
     const dayStart = new Date(`${dateStr}T00:00:00${melOffset(dateStr)}`).toISOString()
     const dayEnd   = new Date(`${dateStr}T23:59:59${melOffset(dateStr)}`).toISOString()
     supabase.from('appointments')
-      .select('id, staff_id, start_time, end_time, duration_mins, total_price, deposit_paid, status, notes, client_id, clients(first_name, last_name, email, phone), appointment_services(service_name, duration_mins, price)')
+      .select('id, staff_id, location_id, start_time, end_time, duration_mins, total_price, deposit_paid, status, notes, staff_notes, booked_online, client_id, clients(first_name, last_name, email, phone), appointment_services(service_name, duration_mins, price, sort_order)')
       .gte('start_time', dayStart).lte('start_time', dayEnd)
       .then(({ data }) => { setAppts(data || []); setLoading(false) })
   }
@@ -2272,7 +2277,7 @@ function AdminCalendar({ staff, categories, allAddons }) {
                 <div key={h} style={{ height: HOUR_H, borderBottom: `1px solid ${BORDER}`, position: 'relative' }}>
                   {[0, 15, 30, 45].map(m => (
                     <div key={m}
-                      onClick={() => setModal({ date: viewDate, hour: h, minute: m, staffId: s.id })}
+                      onClick={(e) => setSlotMenu({ date: viewDate, hour: h, minute: m, staffId: s.id, x: e.clientX, y: e.clientY })}
                       style={{ position: 'absolute', top: (m/15)*SLOT_H, left: 0, right: 0, height: SLOT_H, borderTop: m > 0 ? `1px dashed #EEE` : 'none', cursor: 'pointer', transition: 'background 0.1s' }}
                       onMouseEnter={e => e.currentTarget.style.background = '#F5F0E8'}
                       onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
@@ -2280,8 +2285,22 @@ function AdminCalendar({ staff, categories, allAddons }) {
                   ))}
                 </div>
               ))}
+              {/* Busy times (breaks, lunch, admin) */}
+              {appts.filter(a => a.staff_id === s.id && isBusy(a)).map(a => (
+                <div key={a.id} onClick={() => setBusyModal({ appt: a })}
+                  style={{ position: 'absolute', top: apptTop(a), left: 4, right: 4, height: apptHeight(a), borderRadius: 7, padding: '5px 8px', cursor: 'pointer', boxSizing: 'border-box',
+                    background: 'repeating-linear-gradient(135deg, #EFEAE3, #EFEAE3 6px, #F7F3EE 6px, #F7F3EE 12px)', border: `1px solid ${BORDER}`, zIndex: 2 }}>
+                  <div style={{ fontSize: 12, fontWeight: 700, color: SAGE }}>{a.notes || 'Busy'}</div>
+                  {apptHeight(a) > 38 && <div style={{ fontSize: 11, color: SAGE }}>{fmtTime(new Date(a.start_time).getHours(), new Date(a.start_time).getMinutes())} – {fmtTime(new Date(a.end_time).getHours(), new Date(a.end_time).getMinutes())}</div>}
+                </div>
+              ))}
+              {/* 15-minute reset time after each treatment, shown lightly */}
+              {appts.filter(a => a.staff_id === s.id && !isBusy(a) && a.status !== 'cancelled' && a.status !== 'no_show').map(a => (
+                <div key={a.id + '-reset'} style={{ position: 'absolute', top: apptTop(a) + apptHeight(a) + 3, left: 4, right: 4, height: Math.max(SLOT_H - 3, 8),
+                  background: STAFF_COLORS[colIdx % STAFF_COLORS.length] + '55', borderRadius: 7, pointerEvents: 'none', zIndex: 1 }} />
+              ))}
               {/* Appointment blocks */}
-              {appts.filter(a => a.staff_id === s.id).map(a => {
+              {appts.filter(a => a.staff_id === s.id && !isBusy(a)).map(a => {
                 const top = apptTop(a)
                 const height = apptHeight(a)
                 const svc = a.appointment_services?.[0]
@@ -2290,7 +2309,12 @@ function AdminCalendar({ staff, categories, allAddons }) {
                 return (
                   <div key={a.id} onClick={() => setSelectedAppt(a)}
                     style={{ position: 'absolute', top, left: 4, right: 4, height, background: isCancelled ? '#F5F5F5' : STAFF_COLORS[colIdx % STAFF_COLORS.length], borderRadius: 7, padding: '5px 8px', cursor: 'pointer', overflow: 'hidden', border: `1.5px solid ${isCancelled ? BORDER : STAFF_BORDER[colIdx % STAFF_BORDER.length]}`, zIndex: 2, boxSizing: 'border-box', opacity: isCancelled ? 0.5 : 1 }}>
-                    <div style={{ fontSize: 12, fontWeight: 700, color: WALNUT, lineHeight: 1.2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{client?.first_name} {client?.last_name}</div>
+                    <div style={{ fontSize: 12, fontWeight: 700, color: WALNUT, lineHeight: 1.2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {client ? `${client.first_name} ${client.last_name || ''}` : 'Guest'}
+                      <span style={{ fontWeight: 400, color: SAGE, marginLeft: 6 }} title={[a.booked_online ? 'Booked online' : '', Number(a.deposit_paid) > 0 ? 'Deposit paid' : '', (a.staff_notes || '').includes('CHECK:') ? 'Needs checking' : ''].filter(Boolean).join(' · ')}>
+                        {a.booked_online ? '☁' : ''}{Number(a.deposit_paid) > 0 ? ' $' : ''}{(a.staff_notes || '').includes('CHECK:') ? ' ⚠' : ''}
+                      </span>
+                    </div>
                     {height > 38 && <div style={{ fontSize: 11, color: '#555', marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{svc?.service_name}</div>}
                     {height > 58 && <div style={{ fontSize: 11, color: GOLD, fontWeight: 600, marginTop: 2 }}>${a.total_price}</div>}
                   </div>
@@ -2301,10 +2325,33 @@ function AdminCalendar({ staff, categories, allAddons }) {
         </div>
       </div>
 
+      {slotMenu && (
+        <div style={{ position: 'fixed', inset: 0, zIndex: 900 }} onClick={() => setSlotMenu(null)}>
+          <div style={{ position: 'fixed', left: Math.min(slotMenu.x, window.innerWidth - 220), top: Math.min(slotMenu.y, window.innerHeight - 140), width: 200,
+            background: WHITE, border: `1px solid ${BORDER}`, borderRadius: 10, boxShadow: '0 8px 30px rgba(0,0,0,0.15)', overflow: 'hidden' }}
+            onClick={e => e.stopPropagation()}>
+            <div style={{ padding: '10px 14px', fontSize: 13, fontWeight: 700, color: WALNUT, borderBottom: `1px solid ${BORDER}` }}>
+              {fmtTime(slotMenu.hour, slotMenu.minute)}, {slotMenu.date.toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' })}
+              <div style={{ fontWeight: 400, color: SAGE, fontSize: 12 }}>{staff.find(x => x.id === slotMenu.staffId)?.name}</div>
+            </div>
+            {[['Add appointment', () => { setModal(slotMenu); setSlotMenu(null) }], ['Add busy time', () => { setBusyModal(slotMenu); setSlotMenu(null) }]].map(([label, fn]) => (
+              <button key={label} onClick={fn} style={{ display: 'block', width: '100%', textAlign: 'left', padding: '11px 14px', background: 'none', border: 'none', fontSize: 14, color: WALNUT, cursor: 'pointer' }}
+                onMouseEnter={e => e.currentTarget.style.background = CREAM} onMouseLeave={e => e.currentTarget.style.background = 'none'}>{label}</button>
+            ))}
+          </div>
+        </div>
+      )}
+      {busyModal && (
+        <BusyTimeModal {...busyModal} staff={staff}
+          onClose={() => setBusyModal(null)}
+          onSaved={() => { setBusyModal(null); fetchAppts() }}
+        />
+      )}
       {modal && (
         <AddAppointmentModal
           date={modal.date} hour={modal.hour} minute={modal.minute}
           preStaffId={modal.staffId} staff={staff} allServices={allServices} allAddons={allAddons || []}
+          prefill={modal.prefill}
           onClose={() => setModal(null)}
           onSaved={() => { setModal(null); fetchAppts() }}
         />
@@ -2313,18 +2360,106 @@ function AdminCalendar({ staff, categories, allAddons }) {
         <ApptDetailModal appt={selectedAppt} staff={staff} allServices={allServices}
           onClose={() => setSelectedAppt(null)}
           onStatusChange={() => { setSelectedAppt(null); fetchAppts() }}
+          onBookNext={(c) => { setSelectedAppt(null); setModal({ date: viewDate, hour: 10, minute: 0, staffId: selectedAppt.staff_id, prefill: c }) }}
         />
       )}
     </div>
   )
 }
 
+
+// ── Busy time (breaks, lunch, admin) ─────────────────────────────────────────
+// Saved as an appointment with no client, so online booking can't use that time.
+function BusyTimeModal({ appt, date, hour, minute, staffId, staff, onClose, onSaved }) {
+  const editing = !!appt
+  const start0 = editing ? new Date(appt.start_time) : null
+  const [label, setLabel] = useState(editing ? (appt.notes || 'Break') : 'Lunch')
+  const [who, setWho] = useState(editing ? appt.staff_id : staffId)
+  const [h, setH] = useState(editing ? start0.getHours() : hour)
+  const [m, setM] = useState(editing ? start0.getMinutes() : minute)
+  const [mins, setMins] = useState(editing ? appt.duration_mins : 30)
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  const dayStr = (editing ? start0 : date).toLocaleDateString('en-CA')
+
+  const times = []
+  for (let hh = 8; hh <= 20; hh++) for (const mm of [0, 15, 30, 45]) times.push([hh, mm])
+
+  const save = async () => {
+    setBusy(true); setErr('')
+    const startISO = new Date(`${dayStr}T${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:00${melOffset(dayStr)}`).toISOString()
+    const endISO = new Date(new Date(startISO).getTime() + mins * 60000).toISOString()
+    const loc = LOCATIONS.find(l => isRostered(who, l.id, dayStr))?.id || LOCATIONS[0].id
+    const row = { staff_id: who, location_id: loc, start_time: startISO, end_time: endISO, duration_mins: mins,
+      notes: label.trim() || 'Busy', staff_notes: BUSY_TAG, status: 'confirmed', total_price: 0, deposit_paid: 0, booked_online: false, client_id: null }
+    const { error } = editing
+      ? await supabase.from('appointments').update(row).eq('id', appt.id)
+      : await supabase.from('appointments').insert(row)
+    setBusy(false)
+    if (error) { setErr('Could not save — please try again.'); return }
+    onSaved()
+  }
+  const remove = async () => {
+    setBusy(true)
+    const { error } = await supabase.from('appointments').delete().eq('id', appt.id)
+    setBusy(false)
+    if (error) { setErr('Could not remove — please try again.'); return }
+    onSaved()
+  }
+
+  return (
+    <div style={S.modalOverlay}>
+      <div style={{ ...S.modal, maxWidth: 420 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 18 }}>
+          <h3 style={{ margin: 0, fontSize: 18, fontWeight: 700, color: WALNUT }}>{editing ? 'Busy time' : 'Add busy time'}</h3>
+          <button style={S.modalClose} onClick={onClose}>✕</button>
+        </div>
+        <div style={{ fontSize: 13, color: SAGE, marginBottom: 14 }}>
+          {new Date(`${dayStr}T12:00:00`).toLocaleDateString('en-AU', { weekday: 'long', day: 'numeric', month: 'long' })} — clients can't book this time online.
+        </div>
+        <label style={{ fontSize: 13, color: SAGE }}>What for</label>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', margin: '6px 0 10px' }}>
+          {['Lunch', 'Break', 'Admin', 'Training', 'Personal'].map(x => (
+            <button key={x} onClick={() => setLabel(x)} style={{ ...S.adminSmBtn, padding: '5px 12px', background: label === x ? WALNUT : 'none', color: label === x ? WHITE : WALNUT }}>{x}</button>
+          ))}
+        </div>
+        <input style={{ ...S.input, marginBottom: 14 }} value={label} onChange={e => setLabel(e.target.value)} placeholder="Or type a reason" />
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10, marginBottom: 14 }}>
+          <div>
+            <label style={{ fontSize: 13, color: SAGE }}>Who</label>
+            <select style={S.input} value={who} onChange={e => setWho(e.target.value)}>
+              {staff.map(x => <option key={x.id} value={x.id}>{x.name}</option>)}
+            </select>
+          </div>
+          <div>
+            <label style={{ fontSize: 13, color: SAGE }}>From</label>
+            <select style={S.input} value={`${h}:${m}`} onChange={e => { const [a, b] = e.target.value.split(':'); setH(+a); setM(+b) }}>
+              {times.map(([hh, mm]) => <option key={`${hh}:${mm}`} value={`${hh}:${mm}`}>{fmtTime(hh, mm)}</option>)}
+            </select>
+          </div>
+          <div>
+            <label style={{ fontSize: 13, color: SAGE }}>For</label>
+            <select style={S.input} value={mins} onChange={e => setMins(+e.target.value)}>
+              {[15, 30, 45, 60, 90, 120, 180, 240, 480].map(x => <option key={x} value={x}>{x < 60 ? `${x} min` : `${x / 60} hr${x > 60 ? 's' : ''}`}</option>)}
+            </select>
+          </div>
+        </div>
+        {err && <div style={{ color: '#c0392b', fontSize: 13, marginBottom: 10 }}>{err}</div>}
+        <div style={{ display: 'flex', gap: 10 }}>
+          {editing && <button style={{ ...S.ghostBtn, flex: 1, color: '#c0392b', borderColor: '#c0392b' }} onClick={remove} disabled={busy}>Remove</button>}
+          <button style={{ ...S.primaryBtn, flex: 2 }} onClick={save} disabled={busy}>{busy ? 'Saving…' : 'Save'}</button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 // ── Add Appointment Modal ─────────────────────────────────────────────────────
-function AddAppointmentModal({ date, hour, minute, preStaffId, staff, allServices, allAddons, onClose, onSaved }) {
-  const [firstName, setFirstName] = useState('')
-  const [lastName,  setLastName]  = useState('')
-  const [email,     setEmail]     = useState('')
-  const [mobile,    setMobile]    = useState('')
+function AddAppointmentModal({ date, hour, minute, preStaffId, staff, allServices, allAddons, prefill, onClose, onSaved }) {
+  const [firstName, setFirstName] = useState(prefill?.first_name || '')
+  const [lastName,  setLastName]  = useState(prefill?.last_name || '')
+  const [email,     setEmail]     = useState(prefill?.email || '')
+  const [mobile,    setMobile]    = useState(prefill?.phone || '')
   // Line items: array of { key, type:'service'|'addon', id:'' }
   const [lineItems, setLineItems] = useState([{ key: 1, type: 'service', id: '' }])
   const [staffId,   setStaffId]   = useState(preStaffId || staff[0]?.id || '')
@@ -2533,7 +2668,7 @@ function AddAppointmentModal({ date, hour, minute, preStaffId, staff, allService
         <div style={S.formField}>
           <label style={S.fieldLabel}>Status</label>
           <div style={{ display: 'flex', gap: 8 }}>
-            {[['pencilled_in','Pencilled-in'],['confirmed','Confirmed']].map(([val,lbl]) => (
+            {[['pencilled','Pencilled-in'],['confirmed','Confirmed']].map(([val,lbl]) => (
               <button key={val} onClick={() => setStatus(val)}
                 style={{ flex: 1, padding: '9px 12px', borderRadius: 8, border: `1.5px solid ${status === val ? GOLD : BORDER}`, background: status === val ? GOLD : WHITE, color: status === val ? WHITE : WALNUT, cursor: 'pointer', fontSize: 13, fontFamily: 'system-ui, sans-serif' }}>
                 {lbl}
@@ -2554,7 +2689,16 @@ function AddAppointmentModal({ date, hour, minute, preStaffId, staff, allService
 }
 
 // ── Appointment Detail Modal ──────────────────────────────────────────────────
-function ApptDetailModal({ appt, staff, allServices, onClose, onStatusChange }) {
+function ApptDetailModal({ appt, staff, allServices, onClose, onStatusChange, onBookNext }) {
+  const [isNew, setIsNew] = useState(false)
+  const [confirmCancel, setConfirmCancel] = useState(false)
+  useEffect(() => {
+    // NEW badge: no earlier visits for this client
+    if (!supabase || !appt.client_id) return
+    supabase.from('appointments').select('id', { count: 'exact', head: true })
+      .eq('client_id', appt.client_id).lt('start_time', appt.start_time).not('status', 'in', '("cancelled")')
+      .then(({ count }) => setIsNew((count || 0) === 0))
+  }, [appt.id])
   const [mode, setMode] = useState('view')
   const [saving, setSaving] = useState(false)
   const [copied, setCopied] = useState(false)
@@ -2695,7 +2839,7 @@ function ApptDetailModal({ appt, staff, allServices, onClose, onStatusChange }) 
           <div style={S.formField}>
             <label style={S.fieldLabel}>Status</label>
             <div style={{ display: 'flex', gap: 8 }}>
-              {[['pencilled_in','Pencilled-in'],['confirmed','Confirmed'],['completed','Completed'],['cancelled','Cancelled']].map(([val,lbl]) => (
+              {[['pencilled','Pencilled-in'],['confirmed','Confirmed'],['completed','Completed'],['cancelled','Cancelled']].map(([val,lbl]) => (
                 <button key={val} onClick={() => setStatus(val)}
                   style={{ flex: 1, padding: '7px 6px', borderRadius: 8, border: `1.5px solid ${status === val ? GOLD : BORDER}`, background: status === val ? GOLD : WHITE, color: status === val ? WHITE : WALNUT, cursor: 'pointer', fontSize: 11, fontFamily: 'system-ui, sans-serif' }}>
                   {lbl}
@@ -2714,39 +2858,83 @@ function ApptDetailModal({ appt, staff, allServices, onClose, onStatusChange }) 
     )
   }
 
+  const services = (apptData.appointment_services || []).slice().sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0))
+  const total = Number(apptData.total_price || 0)
+  const paid = Number(apptData.deposit_paid || 0)
+  const balance = Math.max(0, total - paid)
+  const locName = LOCATIONS.find(l => l.id === apptData.location_id)?.name
+  const done = ['completed', 'cancelled', 'no_show'].includes(apptData.status)
+  const line = (icon, content) => (
+    <div style={{ display: 'flex', gap: 10, padding: '6px 0', fontSize: 14, color: WALNUT, alignItems: 'flex-start' }}>
+      <span style={{ width: 18, color: SAGE, textAlign: 'center' }}>{icon}</span><div style={{ flex: 1 }}>{content}</div>
+    </div>
+  )
+
   return (
-    <div style={S.modalOverlay}>
-      <div style={{ ...S.modal, maxWidth: 460 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 }}>
-          <h3 style={{ margin: 0, fontSize: 18, fontWeight: 700, color: WALNUT, fontFamily: "'Cormorant Garamond', Georgia, serif" }}>Appointment</h3>
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-            <button style={{ ...S.adminSmBtn, fontSize: 12, padding: '5px 12px' }} onClick={() => setMode('edit')}>Edit</button>
-            <button style={S.modalClose} onClick={onClose}>✕</button>
+    <div style={S.modalOverlay} onClick={onClose}>
+      <div style={{ ...S.modal, maxWidth: 460, padding: 0 }} onClick={e => e.stopPropagation()}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '16px 22px', borderBottom: `1px solid ${BORDER}` }}>
+          <span style={{ fontSize: 15, fontWeight: 700, color: WALNUT }}>
+            {apptData.status === 'cancelled' ? 'Cancelled appointment' : apptData.status === 'no_show' ? 'Did not show' : balance === 0 && total > 0 ? 'Paid appointment' : 'Appointment'}
+          </span>
+          <button style={S.modalClose} onClick={onClose}>✕</button>
+        </div>
+
+        <div style={{ padding: '14px 22px', background: CREAM, borderBottom: `1px solid ${BORDER}` }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span style={{ fontSize: 18, fontWeight: 700, color: WALNUT }}>{clientName}</span>
+            {isNew && <span style={{ fontSize: 11, fontWeight: 700, color: SAGE, border: `1px solid ${SAGE}`, borderRadius: 10, padding: '1px 8px' }}>NEW</span>}
+          </div>
+          <div style={{ fontSize: 13, color: SAGE, marginTop: 2 }}>
+            {client?.phone && <a href={`tel:${client.phone.replace(/\s/g, '')}`} style={{ color: SAGE }}>{client.phone}</a>}
+            {client?.phone && client?.email ? ' · ' : ''}
+            {client?.email && <a href={`mailto:${client.email}`} style={{ color: SAGE }}>{client.email}</a>}
           </div>
         </div>
 
-        <div style={S.adminCard}>
-          {[
-            ['Client',  clientName || '—'],
-            ['Email',   client?.email || '—'],
-            ['Mobile',  client?.phone || '—'],
-            ['Service', serviceName],
-            ['Staff',   staffMember?.name || '—'],
-            ['Date',    start.toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' })],
-            ['Time',    `${fmtTime(start.getHours(), start.getMinutes())} – ${fmtTime(end.getHours(), end.getMinutes())}`],
-            ['Price',   `$${price}`],
-          ].map(([label, value]) => (
-            <div key={label} style={S.adminRow}>
-              <span style={{ color: SAGE, minWidth: 70 }}>{label}</span>
-              <span style={{ fontWeight: label === 'Price' ? 700 : 400, color: label === 'Price' ? GOLD : WALNUT }}>{value}</span>
+        <div style={{ padding: '14px 22px' }}>
+          <div style={{ fontSize: 16, fontWeight: 700, color: WALNUT, marginBottom: 2 }}>{services[0]?.service_name || serviceName}</div>
+          {services.slice(1).map((x, k) => <div key={k} style={{ fontSize: 13, color: SAGE }}>{x.service_name}</div>)}
+
+          {!done && (
+            <div style={{ display: 'flex', gap: 8, margin: '12px 0 6px', flexWrap: 'wrap' }}>
+              <button style={{ ...S.adminSmBtn, padding: '6px 14px', fontSize: 13 }} onClick={() => setMode('edit')}>Edit</button>
+              <button style={{ ...S.adminSmBtn, padding: '6px 14px', fontSize: 13 }} onClick={() => setMode('edit')}>Reschedule</button>
+              {onBookNext && client && <button style={{ ...S.adminSmBtn, padding: '6px 14px', fontSize: 13 }} onClick={() => onBookNext(client)}>Book next</button>}
+              <button style={{ ...S.adminSmBtn, padding: '6px 14px', fontSize: 13, color: '#c0392b', borderColor: confirmCancel ? '#c0392b' : BORDER }}
+                onClick={() => confirmCancel ? updateStatus('cancelled') : setConfirmCancel(true)}>
+                {confirmCancel ? 'Tap again to cancel' : 'Cancel'}
+              </button>
             </div>
-          ))}
-          <div style={S.adminRow}><span style={{ color: SAGE }}>Status</span><ApptStatusBadge status={apptData.status} /></div>
+          )}
+          {done && onBookNext && client && (
+            <div style={{ margin: '12px 0 6px' }}>
+              <button style={{ ...S.adminSmBtn, padding: '6px 14px', fontSize: 13 }} onClick={() => onBookNext(client)}>Book next</button>
+            </div>
+          )}
+
+          {line('👤', staffMember?.name || '—')}
+          {locName && line('📍', locName)}
+          {line(apptData.booked_online ? '☁' : '✎', apptData.booked_online ? 'Booked online' : 'Booked by staff')}
+          {line('🕐', <>
+            {fmtTime(start.getHours(), start.getMinutes())} – {fmtTime(end.getHours(), end.getMinutes())}, {start.toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' })}
+            <div style={{ fontSize: 12, color: SAGE }}>15 minutes reset time after</div>
+          </>)}
+          {apptData.notes && line('📝', <span><span style={{ color: SAGE }}>Client note: </span>{apptData.notes}</span>)}
+          {apptData.staff_notes && line((apptData.staff_notes || '').includes('CHECK:') ? '⚠' : 'ℹ', <span style={{ fontSize: 13 }}>{apptData.staff_notes}</span>)}
         </div>
 
+        <div style={{ margin: '0 22px', ...S.adminCard }}>
+          <div style={S.adminRow}><span style={{ color: SAGE }}>Total</span><span>${total.toFixed(2)}</span></div>
+          <div style={S.adminRow}><span style={{ color: SAGE }}>Paid</span><span>${paid.toFixed(2)}</span></div>
+          <div style={{ ...S.adminRow, borderBottom: 'none' }}><span style={{ color: SAGE }}>To pay on the day</span><span style={{ fontWeight: 700, color: balance > 0 ? GOLD : WALNUT }}>${balance.toFixed(2)}</span></div>
+        </div>
+
+        <div style={{ padding: '0 22px 4px' }}>
+          {balance > 0 && !done && (<>
         {/* Payment request */}
         <div style={{ background: CREAM, borderRadius: 10, padding: '14px 16px', margin: '14px 0' }}>
-          <div style={{ fontSize: 13, fontWeight: 600, color: WALNUT, marginBottom: 10 }}>Request payment — ${price} due</div>
+          <div style={{ fontSize: 13, fontWeight: 600, color: WALNUT, marginBottom: 10 }}>Request payment — ${balance.toFixed(2)} to pay</div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             {client?.email ? (
               <a href={buildMailto()} style={{ ...S.primaryBtn, display: 'block', textAlign: 'center', textDecoration: 'none', padding: '10px 16px', fontSize: 13 }}>
@@ -2765,15 +2953,22 @@ function ApptDetailModal({ appt, staff, allServices, onClose, onStatusChange }) 
           </div>
         </div>
 
-        {/* Status actions */}
-        {(apptData.status === 'confirmed' || apptData.status === 'pencilled_in') && (
-          <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
-            <button style={{ ...S.adminSmBtn, flex: 1 }} onClick={() => updateStatus('completed')}>✓ Complete</button>
-            <button style={{ ...S.adminSmBtn, flex: 1, color: '#c0392b', borderColor: '#c0392b' }} onClick={() => updateStatus('no_show')}>✗ No show</button>
-            <button style={{ ...S.adminSmBtn, flex: 1, color: '#999', borderColor: '#999' }} onClick={() => updateStatus('cancelled')}>Cancel</button>
-          </div>
-        )}
-        <button style={{ ...S.ghostBtn, width: '100%' }} onClick={onClose}>Close</button>
+          </>)}
+        </div>
+
+        <div style={{ padding: '0 22px 22px' }}>
+          {!done ? (
+            <div style={{ display: 'flex', border: `1px solid ${BORDER}`, borderRadius: 8, overflow: 'hidden' }}>
+              <button style={{ flex: 1, padding: '10px 0', background: CREAM, border: 'none', borderRight: `1px solid ${BORDER}`, cursor: 'pointer', color: WALNUT, fontSize: 14 }} onClick={() => updateStatus('completed')}>Completed</button>
+              <button style={{ flex: 1, padding: '10px 0', background: CREAM, border: 'none', cursor: 'pointer', color: '#c0392b', fontSize: 14 }} onClick={() => updateStatus('no_show')}>Did not show</button>
+            </div>
+          ) : (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <ApptStatusBadge status={apptData.status} />
+              <button style={{ ...S.adminSmBtn, marginLeft: 'auto' }} onClick={() => updateStatus('confirmed')}>Undo — back to confirmed</button>
+            </div>
+          )}
+        </div>
       </div>
     </div>
   )
@@ -2805,7 +3000,7 @@ function AdminDashboard({ staff }) {
       .gte('start_time', dayStart).lte('start_time', dayEnd)
       .not('status', 'in', '("cancelled","no_show")')
       .order('start_time')
-      .then(({ data }) => { setAppts(data || []); setLoading(false) })
+      .then(({ data }) => { setAppts((data || []).filter(a => !isBusy(a))); setLoading(false) })
   }, [])
 
   useEffect(() => {
@@ -2815,7 +3010,7 @@ function AdminDashboard({ staff }) {
       .select('*, clients(first_name, last_name), appointment_services(service_name, duration_mins)')
       .gte('start_time', mon.toISOString()).lte('start_time', sun.toISOString())
       .not('status', 'in', '("cancelled","no_show")')
-      .then(({ data }) => setWeekAppts(data || []))
+      .then(({ data }) => setWeekAppts((data || []).filter(a => !isBusy(a))))
   }, [weekOffset])
 
   const staffName = (id) => staff.find(s => s.id === id)?.name || '—'
@@ -2934,7 +3129,7 @@ function AdminAppointments({ staff }) {
     if (dateFrom) q = q.gte('start_time', new Date(`${dateFrom}T00:00:00${melOffset(dateFrom)}`).toISOString())
     if (dateTo)   q = q.lte('start_time', new Date(`${dateTo}T23:59:59${melOffset(dateTo)}`).toISOString())
     if (statusFilter !== 'all') q = q.eq('status', statusFilter)
-    q.then(({ data }) => { setAppts(data || []); setLoading(false) })
+    q.then(({ data }) => { setAppts((data || []).filter(a => !isBusy(a))); setLoading(false) })
   }, [statusFilter, dateFrom, dateTo])
 
   const updateStatus = async (id, status) => {
@@ -3010,46 +3205,168 @@ function AdminAppointments({ staff }) {
 
 // ── Admin Clients ─────────────────────────────────────────────────────────────
 function AdminClients() {
+  const PAGE = 50
   const [clients, setClients] = useState([])
+  const [total, setTotal] = useState(0)
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
+  const [page, setPage] = useState(0)
+  const [openId, setOpenId] = useState(null)
 
+  // Search the whole client list on the server, 50 at a time, so it works with thousands of clients
   useEffect(() => {
     if (!supabase) { setLoading(false); return }
-    supabase.from('clients')
-      .select('*, appointments(count)')
-      .order('created_at', { ascending: false })
-      .limit(300)
-      .then(({ data }) => { setClients(data || []); setLoading(false) })
-  }, [])
+    setLoading(true)
+    const t = setTimeout(() => {
+      let q = supabase.from('clients')
+        .select('id, first_name, last_name, email, phone, created_at, notes', { count: 'exact' })
+      const words = search.trim().replace(/[%,()]/g, ' ').split(/\s+/).filter(Boolean)
+      words.forEach(w => {
+        const digits = w.replace(/\D/g, '')
+        const ors = [`first_name.ilike.%${w}%`, `last_name.ilike.%${w}%`, `email.ilike.%${w}%`]
+        if (digits.length >= 4) ors.push(`phone.ilike.%${digits.replace(/^61/, '0').split('').join('%')}%`)
+        q = q.or(ors.join(','))
+      })
+      q.order('first_name', { ascending: true }).order('last_name', { ascending: true })
+        .range(page * PAGE, page * PAGE + PAGE - 1)
+        .then(({ data, count }) => { setClients(data || []); setTotal(count || 0); setLoading(false) })
+    }, 250)
+    return () => clearTimeout(t)
+  }, [search, page])
 
-  const filtered = clients.filter(c => {
-    if (!search) return true
-    const q = search.toLowerCase()
-    return (c.first_name + ' ' + (c.last_name || '')).toLowerCase().includes(q) || c.email?.toLowerCase().includes(q) || c.phone?.includes(q)
-  })
+  useEffect(() => { setPage(0) }, [search])
 
+  if (openId) return <AdminClientRecord clientId={openId} onBack={() => setOpenId(null)} />
+
+  const pages = Math.max(1, Math.ceil(total / PAGE))
   return (
     <div>
       <h2 style={S.adminPageTitle}>Clients</h2>
-      <input style={{ ...S.input, marginBottom: 20 }} placeholder="Search by name, email or phone…" value={search} onChange={e => setSearch(e.target.value)} />
+      <input style={{ ...S.input, marginBottom: 12 }} placeholder="Search by name, email or mobile…"
+        value={search} onChange={e => setSearch(e.target.value)} autoFocus />
+      <div style={{ fontSize: 13, color: SAGE, marginBottom: 12 }}>
+        {loading ? 'Searching…' : `${total.toLocaleString()} client${total === 1 ? '' : 's'}${search ? ' found' : ''}`}
+      </div>
       <div style={S.adminCard}>
-        {loading ? (
-          <div style={{ padding: 24, color: SAGE, fontSize: 14 }}>Loading…</div>
-        ) : filtered.length === 0 ? (
+        {!loading && clients.length === 0 ? (
           <div style={{ padding: 24, color: SAGE, fontSize: 14 }}>No clients found.</div>
-        ) : filtered.map(c => (
-          <div key={c.id} style={S.adminRow}>
+        ) : clients.map(c => (
+          <div key={c.id} style={{ ...S.adminRow, cursor: 'pointer' }} onClick={() => setOpenId(c.id)}>
             <div>
               <div style={{ fontWeight: 600, fontSize: 14 }}>{c.first_name} {c.last_name}</div>
-              <div style={{ fontSize: 13, color: SAGE }}>{c.email}{c.phone ? ` · ${c.phone}` : ''}</div>
+              <div style={{ fontSize: 13, color: SAGE }}>{c.phone || ''}{c.phone && c.email ? ' · ' : ''}{c.email || ''}</div>
             </div>
-            <div style={{ textAlign: 'right', fontSize: 13, color: SAGE }}>
-              <div>{c.appointments?.[0]?.count ?? 0} booking{c.appointments?.[0]?.count !== 1 ? 's' : ''}</div>
-              <div>{new Date(c.created_at).toLocaleDateString('en-AU', { day: 'numeric', month: 'short', year: 'numeric' })}</div>
-            </div>
+            <div style={{ fontSize: 13, color: SAGE }}>View ›</div>
           </div>
         ))}
+      </div>
+      {pages > 1 && (
+        <div style={{ display: 'flex', gap: 10, alignItems: 'center', justifyContent: 'center' }}>
+          <button style={S.adminSmBtn} disabled={page === 0} onClick={() => setPage(p => p - 1)}>‹ Previous</button>
+          <span style={{ fontSize: 13, color: SAGE }}>Page {page + 1} of {pages}</span>
+          <button style={S.adminSmBtn} disabled={page >= pages - 1} onClick={() => setPage(p => p + 1)}>Next ›</button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+// One client's record: contact details, notes, money owing and their appointments
+function AdminClientRecord({ clientId, onBack }) {
+  const [client, setClient] = useState(null)
+  const [appts, setAppts] = useState([])
+  const [notes, setNotes] = useState('')
+  const [saved, setSaved] = useState('')
+  const [tab, setTab] = useState('upcoming')
+
+  useEffect(() => {
+    if (!supabase) return
+    supabase.from('clients').select('*').eq('id', clientId).single()
+      .then(({ data }) => { setClient(data); setNotes(data?.notes || '') })
+    supabase.from('appointments')
+      .select('id, start_time, status, total_price, deposit_paid, staff_id, location_id, staff_notes, appointment_services(service_name, sort_order)')
+      .eq('client_id', clientId).order('start_time', { ascending: false })
+      .then(({ data }) => setAppts(data || []))
+  }, [clientId])
+
+  const saveNotes = async () => {
+    setSaved('Saving…')
+    const { error } = await supabase.from('clients').update({ notes, updated_at: new Date().toISOString() }).eq('id', clientId)
+    setSaved(error ? 'Could not save — please try again' : 'Saved')
+    setTimeout(() => setSaved(''), 2500)
+  }
+
+  if (!client) return <div style={{ color: SAGE, fontSize: 14 }}>Loading…</div>
+
+  const now = new Date()
+  const live = appts.filter(a => a.status !== 'cancelled')
+  const upcoming = live.filter(a => new Date(a.start_time) >= now).reverse()
+  const past = appts.filter(a => new Date(a.start_time) < now || a.status === 'cancelled')
+  const owing = upcoming.reduce((sum, a) => sum + Math.max(0, Number(a.total_price) - Number(a.deposit_paid)), 0)
+  const paidAhead = upcoming.reduce((sum, a) => sum + Number(a.deposit_paid || 0), 0)
+  const staffName = (id) => DEFAULT_STAFF.find(s => s.id === id)?.name || ''
+  const locName = (id) => LOCATIONS.find(l => l.id === id)?.name || ''
+  const statusLabel = { confirmed: 'Confirmed', pencilled: 'Pencilled-in', pending: 'Check', completed: 'Completed', cancelled: 'Cancelled', no_show: 'Did not show' }
+  const list = tab === 'upcoming' ? upcoming : past
+  const field = (label, value) => (
+    <div style={{ display: 'flex', padding: '8px 0', borderBottom: `1px solid ${BORDER}`, fontSize: 14 }}>
+      <div style={{ width: 130, color: SAGE }}>{label}</div><div style={{ color: WALNUT }}>{value || '—'}</div>
+    </div>
+  )
+
+  return (
+    <div>
+      <button style={{ ...S.adminSmBtn, marginBottom: 16 }} onClick={onBack}>‹ All clients</button>
+      <h2 style={{ ...S.adminPageTitle, marginBottom: 8 }}>{client.first_name} {client.last_name}</h2>
+      <div style={{ fontSize: 13, color: SAGE, marginBottom: 20 }}>
+        Client since {new Date(client.created_at).toLocaleDateString('en-AU', { month: 'long', year: 'numeric' })}
+        {' · '}{live.filter(a => new Date(a.start_time) < now).length} past visit{live.filter(a => new Date(a.start_time) < now).length === 1 ? '' : 's'}
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 20 }}>
+        <div style={{ ...S.adminCard, padding: '12px 18px' }}>
+          {field('Mobile', client.phone && <a href={`tel:${client.phone.replace(/\s/g, '')}`} style={{ color: WALNUT }}>{client.phone}</a>)}
+          {field('Email', client.email && <a href={`mailto:${client.email}`} style={{ color: WALNUT }}>{client.email}</a>)}
+          {field('Birthday', client.date_of_birth && new Date(client.date_of_birth).toLocaleDateString('en-AU', { day: 'numeric', month: 'long' }))}
+          {field('Paid ahead', `$${paidAhead.toFixed(2)}`)}
+          {field('To pay on the day', `$${owing.toFixed(2)}`)}
+        </div>
+        <div style={{ ...S.adminCard, padding: '12px 18px' }}>
+          <div style={{ fontSize: 13, color: SAGE, marginBottom: 6 }}>Notes (staff only)</div>
+          <textarea style={{ ...S.input, minHeight: 110, fontSize: 14, resize: 'vertical' }} value={notes} onChange={e => setNotes(e.target.value)}
+            placeholder="Preferences, sensitivities, anything the team should know…" />
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 8 }}>
+            <button style={S.adminSmBtn} onClick={saveNotes} disabled={notes === (client.notes || '')}>Save notes</button>
+            <span style={{ fontSize: 12, color: SAGE }}>{saved}</span>
+          </div>
+        </div>
+      </div>
+
+      <div style={{ display: 'flex', gap: 8, margin: '8px 0 12px' }}>
+        {[['upcoming', `Upcoming (${upcoming.length})`], ['past', `Past & cancelled (${past.length})`]].map(([k, l]) => (
+          <button key={k} style={{ ...S.adminSmBtn, padding: '6px 14px', fontSize: 13, background: tab === k ? WALNUT : 'none', color: tab === k ? '#fff' : WALNUT }}
+            onClick={() => setTab(k)}>{l}</button>
+        ))}
+      </div>
+      <div style={S.adminCard}>
+        {list.length === 0 ? <div style={{ padding: 20, color: SAGE, fontSize: 14 }}>None.</div> : list.map(a => {
+          const svc = (a.appointment_services || []).sort((x, y) => x.sort_order - y.sort_order).map(s => s.service_name).join(', ')
+          return (
+            <div key={a.id} style={{ ...S.adminRow, alignItems: 'flex-start' }}>
+              <div>
+                <div style={{ fontWeight: 600, fontSize: 14 }}>
+                  {new Date(a.start_time).toLocaleString('en-AU', { timeZone: 'Australia/Melbourne', weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' })}
+                </div>
+                <div style={{ fontSize: 13, color: SAGE }}>{svc || 'Treatment'} · {staffName(a.staff_id)}{locName(a.location_id) ? ` · ${locName(a.location_id)}` : ''}</div>
+                {a.staff_notes && <div style={{ fontSize: 12, color: SAGE, marginTop: 4, maxWidth: 520 }}>{a.staff_notes}</div>}
+              </div>
+              <div style={{ textAlign: 'right', fontSize: 13, color: SAGE, whiteSpace: 'nowrap' }}>
+                <div>{statusLabel[a.status] || a.status}</div>
+                <div>${Number(a.total_price).toFixed(2)}{Number(a.deposit_paid) > 0 ? ` · paid $${Number(a.deposit_paid).toFixed(2)}` : ''}</div>
+              </div>
+            </div>
+          )
+        })}
       </div>
     </div>
   )
