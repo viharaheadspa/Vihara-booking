@@ -2246,6 +2246,19 @@ function AdminPanel({ categories, setCategories, allAddons, setAllAddons, staff,
   )
 }
 
+// The other guest(s) of a couples booking: same start time and location, linked by the
+// "Couples partner of booking VHxxxxxx" note, or (for imported bookings) both marked as couples
+const COUPLES_RE = /Couples/i
+function couplesGroup(appt, dayAppts) {
+  if (!appt || isBusy(appt)) return [appt]
+  const ref = (a) => `VH${a.id.slice(-6).toUpperCase()}`
+  const text = (a) => `${a.notes || ''} ${a.staff_notes || ''}`
+  const same = dayAppts.filter(a => a.id !== appt.id && !isBusy(a) && a.start_time === appt.start_time && a.location_id === appt.location_id)
+  const linked = same.filter(a => text(a).includes(ref(appt)) || text(appt).includes(ref(a)))
+  const mates = linked.length ? linked : (COUPLES_RE.test(text(appt)) ? same.filter(a => COUPLES_RE.test(text(a))) : [])
+  return [appt, ...mates]
+}
+
 // ── Month picker (jump to any day) ───────────────────────────────────────────
 function MonthPicker({ value, onPick }) {
   const [month, setMonth] = useState(() => new Date(value.getFullYear(), value.getMonth(), 1))
@@ -2569,7 +2582,7 @@ function AdminCalendar({ staff, categories, allAddons }) {
         />
       )}
       {selectedAppt && (
-        <ApptDetailModal appt={selectedAppt} staff={staff} allServices={allServices}
+        <ApptDetailModal appt={selectedAppt} group={couplesGroup(selectedAppt, appts)} staff={staff} allServices={allServices}
           onClose={() => setSelectedAppt(null)}
           onStatusChange={() => { setSelectedAppt(null); fetchAppts() }}
           onBookNext={(c) => { setSelectedAppt(null); setModal({ date: viewDate, hour: 10, minute: 0, staffId: selectedAppt.staff_id, prefill: c }) }}
@@ -2902,7 +2915,7 @@ function AddAppointmentModal({ date, hour, minute, preStaffId, staff, allService
 }
 
 // ── Appointment Detail Modal ──────────────────────────────────────────────────
-function ApptDetailModal({ appt, staff, allServices, onClose, onStatusChange, onBookNext, onReschedule }) {
+function ApptDetailModal({ appt, group, staff, allServices, onClose, onStatusChange, onBookNext, onReschedule }) {
   const [isNew, setIsNew] = useState(false)
   const [confirmCancel, setConfirmCancel] = useState(false)
   useEffect(() => {
@@ -3040,7 +3053,8 @@ function ApptDetailModal({ appt, staff, allServices, onClose, onStatusChange, on
   const smsBody = `Hi ${clientName.split(' ')[0]}, your ${serviceName} at Vihara Head Spa is confirmed for ${dateLabel} at ${timeLabel}. Pay securely here: ${payUrl} — ref ${ref}. See you soon!`
 
   if (mode === 'checkout') {
-    return <CheckoutModal appt={apptData} clientName={clientName} onBack={() => setMode('view')} onDone={onStatusChange} />
+    const others = (group || []).filter(g => g.id !== apptData.id && !['completed', 'cancelled', 'no_show'].includes(g.status))
+    return <CheckoutModal appts={[apptData, ...others]} onBack={() => setMode('view')} onDone={onStatusChange} />
   }
 
   if (mode === 'edit') {
@@ -3211,7 +3225,7 @@ function ApptDetailModal({ appt, staff, allServices, onClose, onStatusChange, on
           {!done && (
             <button onClick={() => setMode('checkout')}
               style={{ width: '100%', padding: '13px 0', marginBottom: 10, borderRadius: 8, border: 'none', background: WALNUT, color: WHITE, fontSize: 15, fontWeight: 700, cursor: 'pointer', fontFamily: 'inherit', letterSpacing: 0.3 }}>
-              Checkout
+              {(group || []).filter(g => g.id !== apptData.id && !['completed', 'cancelled', 'no_show'].includes(g.status)).length ? 'Checkout both guests' : 'Checkout'}
             </button>
           )}
           {!done ? (
@@ -3235,26 +3249,33 @@ function ApptDetailModal({ appt, staff, allServices, onClose, onStatusChange, on
 const PAY_METHODS = [['card', 'Card (EFTPOS)'], ['cash', 'Cash'], ['gift_card', 'Gift card'], ['bank_transfer', 'Bank transfer']]
 const cmoney = (n) => `$${Number(n || 0).toFixed(2)}`
 
-function CheckoutModal({ appt, clientName, onBack, onDone }) {
-  const items = (appt.appointment_services || []).slice().sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0))
-  const total = Number(appt.total_price || 0)
-  const alreadyPaid = Number(appt.deposit_paid || 0)
+function CheckoutModal({ appts, onBack, onDone }) {
+  // One bill for one booking, or for every guest of a couples booking
+  const guestName = (a, i) => { const c = a.clients; return c ? `${c.first_name} ${c.last_name || ''}`.trim() : `Guest ${i + 1}` }
+  const guests = appts.map((a, i) => ({
+    a, name: guestName(a, i),
+    items: (a.appointment_services || []).slice().sort((x, y) => (x.sort_order || 0) - (y.sort_order || 0)),
+    total: Number(a.total_price || 0), paid: Number(a.deposit_paid || 0),
+  }))
+  const total = guests.reduce((t, g) => t + g.total, 0)
+  const alreadyPaid = guests.reduce((t, g) => t + g.paid, 0)
   const [discount, setDiscount] = useState('')
-  const [pays, setPays] = useState([])            // [{ method, amount, code }]
+  const [pays, setPays] = useState([])            // [{ method, amount, code, giftId, giftLeft }]
   const [method, setMethod] = useState('card')
   const [amount, setAmount] = useState('')
   const [code, setCode] = useState('')
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
 
+  const r2 = (n) => Math.round(n * 100) / 100
   const disc = Math.min(Math.max(0, Number(discount) || 0), total)
   const takenNow = pays.reduce((t, p) => t + p.amount, 0)
-  const toPay = Math.max(0, Math.round((total - disc - alreadyPaid - takenNow) * 100) / 100)
+  const toPay = Math.max(0, r2(total - disc - alreadyPaid - takenNow))
   useEffect(() => { setAmount(toPay ? toPay.toFixed(2) : '') }, [toPay])
 
   const addPayment = async () => {
     setError('')
-    let amt = Math.round((Number(amount) || 0) * 100) / 100
+    let amt = r2(Number(amount) || 0)
     if (amt <= 0) { setError('Please enter an amount.'); return }
     if (amt > toPay) amt = toPay
     if (method === 'gift_card') {
@@ -3264,7 +3285,7 @@ function CheckoutModal({ appt, clientName, onBack, onDone }) {
       if (!gc) { setError(`No gift card found with code ${c}.`); return }
       const left = Number(gc.remaining) - pays.filter(p => p.giftId === gc.id).reduce((t, p) => t + p.amount, 0)
       if (left <= 0) { setError(`Gift card ${gc.code} has no balance left.`); return }
-      if (amt > left) amt = Math.round(left * 100) / 100
+      if (amt > left) amt = r2(left)
       setPays(p => [...p, { method, amount: amt, code: gc.code, giftId: gc.id, giftLeft: left - amt }])
       setCode('')
     } else {
@@ -3275,39 +3296,53 @@ function CheckoutModal({ appt, clientName, onBack, onDone }) {
   const complete = async () => {
     setError(''); setSaving(true)
     try {
-      const newTotal = Math.round((total - disc) * 100) / 100
-      const newPaid = Math.round((alreadyPaid + takenNow) * 100) / 100
-      let { data: inv } = await supabase.from('invoices').select('id, subtotal').eq('appointment_id', appt.id).order('issued_at', { ascending: true }).limit(1).maybeSingle()
-      if (!inv) {
-        const { data: ni, error: iErr } = await supabase.from('invoices').insert({ appointment_id: appt.id, client_id: appt.client_id, subtotal: total, total, amount_paid: alreadyPaid, status: 'unpaid' }).select('id, subtotal').single()
-        if (iErr) throw iErr
-        inv = ni
+      // Share the discount across guests by price, then work out what each guest still owes
+      const shares = guests.map(g => {
+        const d = total > 0 ? r2(disc * g.total / total) : 0
+        return { ...g, disc: d, newTotal: r2(g.total - d), owed: Math.max(0, r2(g.total - d - g.paid)), got: 0, rows: [] }
+      })
+      const fix = r2(disc - shares.reduce((t, s) => t + s.disc, 0))   // rounding cents go to the first guest
+      if (fix && shares.length) { shares[0].disc = r2(shares[0].disc + fix); shares[0].newTotal = r2(shares[0].total - shares[0].disc); shares[0].owed = Math.max(0, r2(shares[0].newTotal - shares[0].paid)) }
+      // Put each payment against the guests who still owe, in order
+      for (const p of pays) {
+        let left = p.amount
+        for (const s of shares) {
+          if (left <= 0) break
+          const take = r2(Math.min(left, s.owed - s.got))
+          if (take <= 0) continue
+          s.rows.push({ ...p, amount: take }); s.got = r2(s.got + take); left = r2(left - take)
+        }
+        if (left > 0 && shares.length) shares[shares.length - 1].rows.push({ ...p, amount: left })
       }
-      if (pays.length) {
-        const { error: pErr } = await supabase.from('payments').insert(pays.map(p => ({
-          invoice_id: inv.id, amount: p.amount, method: p.method,
-          reference: p.code ? `Gift card ${p.code}` : 'Checkout', location_id: appt.location_id,
-        })))
-        if (pErr && /location_id/.test(pErr.message)) {
-          const { error: e2 } = await supabase.from('payments').insert(pays.map(p => ({ invoice_id: inv.id, amount: p.amount, method: p.method, reference: p.code ? `Gift card ${p.code}` : 'Checkout' })))
-          if (e2) throw e2
-        } else if (pErr) throw pErr
+      for (const s of shares) {
+        let { data: inv } = await supabase.from('invoices').select('id').eq('appointment_id', s.a.id).order('issued_at', { ascending: true }).limit(1).maybeSingle()
+        if (!inv) {
+          const { data: ni, error: iErr } = await supabase.from('invoices').insert({ appointment_id: s.a.id, client_id: s.a.client_id, subtotal: s.total, total: s.total, amount_paid: s.paid, status: 'unpaid' }).select('id').single()
+          if (iErr) throw iErr
+          inv = ni
+        }
+        if (s.rows.length) {
+          const ref = (p) => (p.code ? `Gift card ${p.code}` : 'Checkout') + (shares.length > 1 ? ' (couples)' : '')
+          const rows = s.rows.map(p => ({ invoice_id: inv.id, amount: p.amount, method: p.method, reference: ref(p), location_id: s.a.location_id }))
+          let { error: pErr } = await supabase.from('payments').insert(rows)
+          if (pErr && /location_id/.test(pErr.message)) ({ error: pErr } = await supabase.from('payments').insert(rows.map(({ location_id, ...r }) => r)))
+          if (pErr) throw pErr
+        }
+        const newPaid = r2(s.paid + s.rows.reduce((t, p) => t + p.amount, 0))
+        const fullyPaid = newPaid >= s.newTotal - 0.005
+        const { error: invErr } = await supabase.from('invoices').update({
+          discount: s.disc, total: s.newTotal, amount_paid: newPaid,
+          status: fullyPaid ? 'paid' : 'unpaid', paid_at: fullyPaid ? new Date().toISOString() : null,
+        }).eq('id', inv.id)
+        if (invErr) throw invErr
+        const { error: aErr } = await supabase.from('appointments').update({ total_price: s.newTotal, deposit_paid: newPaid, status: 'completed' }).eq('id', s.a.id)
+        if (aErr) throw aErr
       }
       for (const p of pays.filter(x => x.giftId)) {
         const { data: gc } = await supabase.from('gift_cards').select('remaining').eq('id', p.giftId).single()
         const remaining = Math.max(0, Number(gc.remaining) - p.amount)
         await supabase.from('gift_cards').update({ remaining, is_active: remaining > 0 }).eq('id', p.giftId)
       }
-      const fullyPaid = newPaid >= newTotal - 0.005
-      const { error: invErr } = await supabase.from('invoices').update({
-        discount: disc, total: newTotal, amount_paid: newPaid,
-        status: fullyPaid ? 'paid' : 'unpaid', paid_at: fullyPaid ? new Date().toISOString() : null,
-      }).eq('id', inv.id)
-      if (invErr) throw invErr
-      const { error: aErr } = await supabase.from('appointments').update({
-        total_price: newTotal, deposit_paid: newPaid, status: 'completed',
-      }).eq('id', appt.id)
-      if (aErr) throw aErr
       onDone()
     } catch (e) { setError(`Something went wrong: ${e?.message || 'unknown error'}`) }
     finally { setSaving(false) }
@@ -3321,16 +3356,21 @@ function CheckoutModal({ appt, clientName, onBack, onDone }) {
 
   return (
     <div style={S.modalOverlay}>
-      <div style={{ ...S.modal, maxWidth: 460 }}>
+      <div style={{ ...S.modal, maxWidth: 460, maxHeight: '92vh', overflowY: 'auto' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-          <h3 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: WALNUT, fontFamily: "'Cormorant Garamond', Georgia, serif" }}>Checkout</h3>
+          <h3 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: WALNUT, fontFamily: "'Cormorant Garamond', Georgia, serif" }}>{guests.length > 1 ? 'Checkout — couples' : 'Checkout'}</h3>
           <button style={S.modalClose} onClick={onBack}>✕</button>
         </div>
-        <div style={{ fontSize: 14, color: SAGE, marginBottom: 14 }}>{clientName}</div>
+        <div style={{ fontSize: 14, color: SAGE, marginBottom: 14 }}>{guests.map(g => g.name).join(' & ')}</div>
 
         <div style={{ borderTop: `1px solid ${BORDER}`, borderBottom: `1px solid ${BORDER}`, padding: '6px 0' }}>
-          {items.map((x, k) => row(x.service_name, cmoney(x.price)))}
-          {items.length === 0 && row('Appointment', cmoney(total))}
+          {guests.map((g, gi) => (
+            <div key={g.a.id} style={{ paddingTop: gi ? 8 : 0 }}>
+              {guests.length > 1 && <div style={{ fontSize: 12, color: SAGE, textTransform: 'uppercase', letterSpacing: 0.8, paddingTop: 4 }}>{g.name}</div>}
+              {g.items.map((x, k) => <div key={k}>{row(x.service_name, cmoney(x.price))}</div>)}
+              {g.items.length === 0 && row('Appointment', cmoney(g.total))}
+            </div>
+          ))}
         </div>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 0', fontSize: 14, color: WALNUT }}>
           <span>Discount ($)</span>
@@ -3361,7 +3401,7 @@ function CheckoutModal({ appt, clientName, onBack, onDone }) {
               <input style={{ ...S.input, flex: 1, margin: 0 }} inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} />
               <button style={{ ...S.primaryBtn, padding: '8px 16px', fontSize: 13 }} onClick={addPayment}>Add payment</button>
             </div>
-            <div style={{ fontSize: 12, color: SAGE, marginTop: 6 }}>For card, put it through the EFTPOS machine first, then add it here. You can split between methods.</div>
+            <div style={{ fontSize: 12, color: SAGE, marginTop: 6 }}>For card, put it through the EFTPOS machine first, then add it here. You can split between methods{guests.length > 1 ? ' — one payment can cover both guests' : ''}.</div>
           </div>
         )}
 
@@ -3369,7 +3409,7 @@ function CheckoutModal({ appt, clientName, onBack, onDone }) {
         <div style={{ display: 'flex', gap: 10, marginTop: 18 }}>
           <button style={{ ...S.ghostBtn, flex: 1 }} onClick={onBack} disabled={saving}>Back</button>
           <button style={{ ...S.primaryBtn, flex: 2, opacity: saving || toPay > 0 ? 0.5 : 1 }} onClick={complete} disabled={saving || toPay > 0}>
-            {saving ? 'Saving…' : toPay > 0 ? `${cmoney(toPay)} still to pay` : 'Complete checkout'}
+            {saving ? 'Saving…' : toPay > 0 ? `${cmoney(toPay)} still to pay` : guests.length > 1 ? 'Complete checkout for both' : 'Complete checkout'}
           </button>
         </div>
       </div>
