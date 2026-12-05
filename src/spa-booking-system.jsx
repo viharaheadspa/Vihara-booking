@@ -2196,6 +2196,39 @@ function AdminPanel({ categories, setCategories, allAddons, setAllAddons, staff,
   )
 }
 
+// ── Month picker (jump to any day) ───────────────────────────────────────────
+function MonthPicker({ value, onPick }) {
+  const [month, setMonth] = useState(() => new Date(value.getFullYear(), value.getMonth(), 1))
+  const today = new Date()
+  const same = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate()
+  const lead = (month.getDay() + 6) % 7   // weeks start on Monday
+  const days = new Date(month.getFullYear(), month.getMonth() + 1, 0).getDate()
+  const cells = [...Array(lead).fill(null), ...Array.from({ length: days }, (_, i) => new Date(month.getFullYear(), month.getMonth(), i + 1))]
+  const shift = (n) => setMonth(m => new Date(m.getFullYear(), m.getMonth() + n, 1))
+  const nav = { border: `1px solid ${BORDER}`, background: WHITE, borderRadius: 6, width: 30, height: 30, cursor: 'pointer', color: WALNUT, fontSize: 15 }
+  return (
+    <div style={{ position: 'absolute', top: '100%', left: 0, marginTop: 6, zIndex: 50, width: 290, background: WHITE, border: `1px solid ${BORDER}`, borderRadius: 12, boxShadow: '0 10px 30px rgba(0,0,0,0.15)', padding: 14 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+        <button style={nav} onClick={() => shift(-1)}>‹</button>
+        <span style={{ fontWeight: 700, color: WALNUT, fontSize: 15 }}>{month.toLocaleDateString('en-AU', { month: 'long', year: 'numeric' })}</span>
+        <button style={nav} onClick={() => shift(1)}>›</button>
+      </div>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(7, 1fr)', gap: 2, textAlign: 'center' }}>
+        {['M', 'T', 'W', 'T', 'F', 'S', 'S'].map((d, i) => <div key={i} style={{ fontSize: 11, color: SAGE, padding: '4px 0' }}>{d}</div>)}
+        {cells.map((d, i) => d ? (
+          <button key={i} onClick={() => onPick(d)}
+            style={{ height: 34, borderRadius: 8, cursor: 'pointer', fontSize: 13, fontFamily: 'inherit',
+              border: same(d, today) ? `1.5px solid ${GOLD}` : '1px solid transparent',
+              background: same(d, value) ? WALNUT : 'transparent', color: same(d, value) ? WHITE : WALNUT, fontWeight: same(d, value) ? 700 : 400 }}>
+            {d.getDate()}
+          </button>
+        ) : <div key={i} />)}
+      </div>
+      <button onClick={() => onPick(new Date())} style={{ width: '100%', marginTop: 10, padding: '8px 0', borderRadius: 8, border: `1px solid ${BORDER}`, background: CREAM, color: WALNUT, cursor: 'pointer', fontSize: 13, fontFamily: 'inherit' }}>Go to today</button>
+    </div>
+  )
+}
+
 // ── Admin Calendar (Timely-style) ─────────────────────────────────────────────
 const BUSY_TAG = '[Busy time]'
 const isBusy = (a) => !a.client_id && (a.staff_notes || '').startsWith(BUSY_TAG)
@@ -2209,6 +2242,13 @@ function AdminCalendar({ staff, categories, allAddons }) {
   const [selectedAppt, setSelectedAppt] = useState(null)
   const [slotMenu, setSlotMenu] = useState(null)     // { date, hour, minute, staffId, x, y }
   const [busyModal, setBusyModal] = useState(null)   // { date, hour, minute, staffId } or { appt }
+  const [pickerOpen, setPickerOpen] = useState(false)
+  // Reschedule: the appointment sits in the holding area until it's dropped on a new time
+  const [holding, setHolding] = useState(null)        // the appointment being moved
+  const [pendingMove, setPendingMove] = useState(null) // { staffId, hour, minute }
+  const [moving, setMoving] = useState(false)
+  const [moveErr, setMoveErr] = useState('')
+  const [dragOver, setDragOver] = useState(null)       // staff id of the column being dragged over
 
   const START_H = 8
   const END_H = 20
@@ -2255,12 +2295,23 @@ function AdminCalendar({ staff, categories, allAddons }) {
     <div>
       {/* Toolbar */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 20, flexWrap: 'wrap' }}>
-        <button style={S.calNavBtn} onClick={() => setViewDate(d => { const n=new Date(d); n.setDate(d.getDate()-1); return n })}>‹</button>
-        <button style={{ ...S.calNavBtn, padding: '6px 14px', fontSize: 12 }} onClick={() => setViewDate(new Date())}>Today</button>
-        <button style={S.calNavBtn} onClick={() => setViewDate(d => { const n=new Date(d); n.setDate(d.getDate()+1); return n })}>›</button>
-        <span style={{ fontSize: 16, fontWeight: 700, color: WALNUT }}>
-          {viewDate.toLocaleDateString('en-AU', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}
-        </span>
+        <button style={S.calNavBtn} title="Back a week" onClick={() => setViewDate(d => { const n=new Date(d); n.setDate(d.getDate()-7); return n })}>«</button>
+        <button style={S.calNavBtn} title="Back a day" onClick={() => setViewDate(d => { const n=new Date(d); n.setDate(d.getDate()-1); return n })}>‹</button>
+        <button style={{ ...S.calNavBtn, padding: '6px 14px', fontSize: 12 }} onClick={() => { setViewDate(new Date()); setPickerOpen(o => !o) }}>Today 📅</button>
+        <button style={S.calNavBtn} title="Forward a day" onClick={() => setViewDate(d => { const n=new Date(d); n.setDate(d.getDate()+1); return n })}>›</button>
+        <button style={S.calNavBtn} title="Forward a week" onClick={() => setViewDate(d => { const n=new Date(d); n.setDate(d.getDate()+7); return n })}>»</button>
+        <div style={{ position: 'relative' }}>
+          <button onClick={() => setPickerOpen(o => !o)}
+            style={{ fontSize: 16, fontWeight: 700, color: WALNUT, background: 'none', border: 'none', cursor: 'pointer', fontFamily: 'inherit', padding: '4px 6px' }}>
+            {viewDate.toLocaleDateString('en-AU', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })} ▾
+          </button>
+          {pickerOpen && (
+            <>
+              <div style={{ position: 'fixed', inset: 0, zIndex: 40 }} onClick={() => setPickerOpen(false)} />
+              <MonthPicker value={viewDate} onPick={(d) => { setViewDate(d); setPickerOpen(false) }} />
+            </>
+          )}
+        </div>
         {loading && <span style={{ fontSize: 12, color: SAGE }}>Loading…</span>}
         <div style={{ display: 'flex', border: `1px solid ${BORDER}`, borderRadius: 8, overflow: 'hidden', marginLeft: 'auto' }}>
           {[['day', 'Whole day'], ['medium', 'Medium'], ['large', 'Large']].map(([z, label]) => (
@@ -2274,6 +2325,70 @@ function AdminCalendar({ staff, categories, allAddons }) {
           + New appointment
         </button>
       </div>
+
+      {/* Reschedule holding area */}
+      {holding && (() => {
+        const hc = holding.clients
+        const hName = hc ? `${hc.first_name} ${hc.last_name || ''}`.trim() : 'Guest'
+        const hSvc = (holding.appointment_services || []).slice().sort((x, y) => (x.sort_order || 0) - (y.sort_order || 0))
+        const hMins = Math.round((new Date(holding.end_time) - new Date(holding.start_time)) / 60000) || holding.duration_mins || 60
+        const hFrom = new Date(holding.start_time)
+        const couples = /Couples/i.test(`${holding.notes || ''} ${holding.staff_notes || ''}`)
+        let confirm = null
+        if (pendingMove) {
+          const who = staff.find(x => x.id === pendingMove.staffId)
+          const startMin = pendingMove.hour * 60 + pendingMove.minute
+          const clash = appts.some(a => a.id !== holding.id && a.staff_id === pendingMove.staffId && !['cancelled', 'no_show'].includes(a.status) && (() => {
+            const as = new Date(a.start_time), ae = new Date(a.end_time)
+            const s0 = as.getHours() * 60 + as.getMinutes(), e0 = ae.getHours() * 60 + ae.getMinutes()
+            return startMin < e0 && startMin + hMins > s0
+          })())
+          const rostered = LOCATIONS.some(l => isRostered(pendingMove.staffId, l.id, dateStr))
+          confirm = { who, clash, rostered, label: `${viewDate.toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' })} at ${fmtTime(pendingMove.hour, pendingMove.minute)} with ${who?.name || 'staff'}` }
+        }
+        return (
+          <div style={{ background: CREAM, border: `1.5px dashed ${GOLD}`, borderRadius: 10, padding: '12px 14px', marginBottom: 14 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+              <div draggable
+                onDragStart={e => { e.dataTransfer.setData('text/plain', holding.id); e.dataTransfer.effectAllowed = 'move' }}
+                onDragEnd={() => setDragOver(null)}
+                style={{ cursor: 'grab', background: WHITE, border: `1.5px solid ${WALNUT}`, borderRadius: 8, padding: '8px 12px', minWidth: 200, boxShadow: '0 3px 10px rgba(0,0,0,0.12)' }}>
+                <div style={{ fontWeight: 700, color: WALNUT, fontSize: 14 }}>⠿ {hName}</div>
+                <div style={{ fontSize: 12, color: SAGE }}>{hSvc.map(x => x.service_name.replace('Add-on: ', '+ ')).join(', ') || 'Appointment'} · {hMins} min</div>
+                <div style={{ fontSize: 11, color: SAGE }}>Was {hFrom.toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' })} {fmtTime(hFrom.getHours(), hFrom.getMinutes())}</div>
+              </div>
+              <div style={{ flex: 1, minWidth: 220, fontSize: 13, color: WALNUT, lineHeight: 1.5 }}>
+                <b>Rescheduling.</b> Go to the new day (use the arrows or the date ▾), then <b>drag this card</b> onto the new time and therapist. On an iPad you can just <b>tap the new time</b>.
+                {couples && <div style={{ color: '#a0522d', marginTop: 4 }}>This is a couples booking. Remember to move the other guest too.</div>}
+              </div>
+              <button style={S.adminSmBtn} onClick={() => { setHolding(null); setPendingMove(null); setMoveErr('') }}>Cancel reschedule</button>
+            </div>
+            {confirm && (
+              <div style={{ marginTop: 12, paddingTop: 12, borderTop: `1px solid ${BORDER}`, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <div style={{ flex: 1, minWidth: 220, fontSize: 14, color: WALNUT }}>
+                  Move to <b>{confirm.label}</b>?
+                  {confirm.clash && <div style={{ color: '#c0392b', fontSize: 13 }}>⚠ This overlaps another booking for {confirm.who?.name}.</div>}
+                  {!confirm.rostered && <div style={{ color: '#c0392b', fontSize: 13 }}>⚠ {confirm.who?.name} isn't rostered on this day.</div>}
+                  {moveErr && <div style={{ color: '#c0392b', fontSize: 13 }}>{moveErr}</div>}
+                </div>
+                <button style={S.ghostBtn} onClick={() => setPendingMove(null)} disabled={moving}>Choose again</button>
+                <button style={{ ...S.primaryBtn, padding: '10px 20px' }} disabled={moving} onClick={async () => {
+                  setMoving(true); setMoveErr('')
+                  try {
+                    const startISO = new Date(`${dateStr}T${String(pendingMove.hour).padStart(2, '0')}:${String(pendingMove.minute).padStart(2, '0')}:00${melOffset(dateStr)}`).toISOString()
+                    const endISO = new Date(new Date(startISO).getTime() + hMins * 60000).toISOString()
+                    const loc = LOCATIONS.find(l => isRostered(pendingMove.staffId, l.id, dateStr))?.id || holding.location_id
+                    const { error } = await supabase.from('appointments').update({ start_time: startISO, end_time: endISO, staff_id: pendingMove.staffId, location_id: loc }).eq('id', holding.id)
+                    if (error) throw error
+                    setHolding(null); setPendingMove(null); fetchAppts()
+                  } catch (e) { setMoveErr(`Couldn't move it: ${e?.message || 'unknown error'}`) }
+                  finally { setMoving(false) }
+                }}>{moving ? 'Moving…' : 'Move here'}</button>
+              </div>
+            )}
+          </div>
+        )
+      })()}
 
       {/* Calendar */}
       <div style={{ background: WHITE, borderRadius: 10, border: `1px solid ${BORDER}`, overflowX: 'auto' }}>
@@ -2301,13 +2416,21 @@ function AdminCalendar({ staff, categories, allAddons }) {
 
           {/* Staff columns */}
           {staff.map((s, colIdx) => (
-            <div key={s.id} style={{ borderLeft: `1px solid ${BORDER}`, position: 'relative' }}>
+            <div key={s.id} style={{ borderLeft: `1px solid ${BORDER}`, position: 'relative', background: holding && dragOver === s.id ? '#F5EDE0' : 'transparent' }}
+              onDragOver={holding ? (e => { e.preventDefault(); if (dragOver !== s.id) setDragOver(s.id) }) : undefined}
+              onDragLeave={holding ? (e => { if (!e.currentTarget.contains(e.relatedTarget)) setDragOver(null) }) : undefined}
+              onDrop={holding ? (e => {
+                e.preventDefault(); setDragOver(null)
+                const y = e.clientY - e.currentTarget.getBoundingClientRect().top
+                const mins = Math.max(0, Math.min((END_H - START_H) * 60 - 15, Math.round(y / SLOT_H) * 15))
+                setPendingMove({ staffId: s.id, hour: START_H + Math.floor(mins / 60), minute: mins % 60 }); setMoveErr('')
+              }) : undefined}>
               {/* Hour rows with click zones */}
               {hours.map(h => (
                 <div key={h} style={{ height: HOUR_H, borderBottom: `1px solid ${BORDER}`, position: 'relative' }}>
                   {[0, 15, 30, 45].map(m => (
                     <div key={m}
-                      onClick={(e) => setSlotMenu({ date: viewDate, hour: h, minute: m, staffId: s.id, x: e.clientX, y: e.clientY })}
+                      onClick={(e) => holding ? (setPendingMove({ staffId: s.id, hour: h, minute: m }), setMoveErr('')) : setSlotMenu({ date: viewDate, hour: h, minute: m, staffId: s.id, x: e.clientX, y: e.clientY })}
                       style={{ position: 'absolute', top: (m/15)*SLOT_H, left: 0, right: 0, height: SLOT_H, borderTop: m > 0 ? `1px dashed #EEE` : 'none', cursor: 'pointer', transition: 'background 0.1s' }}
                       onMouseEnter={e => e.currentTarget.style.background = '#F5F0E8'}
                       onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
@@ -2340,7 +2463,7 @@ function AdminCalendar({ staff, categories, allAddons }) {
                 const isCancelled = a.status === 'cancelled' || a.status === 'no_show'
                 return (
                   <div key={a.id} onClick={() => setSelectedAppt(a)}
-                    style={{ position: 'absolute', top, left: 3, right: 3, height, background: isCancelled ? '#F5F5F5' : STAFF_COLORS[colIdx % STAFF_COLORS.length], borderRadius: 7, padding: compact ? '2px 6px' : '5px 8px', cursor: 'pointer', overflow: 'hidden', border: `1.5px solid ${isCancelled ? BORDER : STAFF_BORDER[colIdx % STAFF_BORDER.length]}`, zIndex: 2, boxSizing: 'border-box', opacity: isCancelled ? 0.5 : 1 }}>
+                    style={{ position: 'absolute', top, left: 3, right: 3, height, background: isCancelled ? '#F5F5F5' : STAFF_COLORS[colIdx % STAFF_COLORS.length], borderRadius: 7, padding: compact ? '2px 6px' : '5px 8px', cursor: 'pointer', overflow: 'hidden', border: `1.5px solid ${isCancelled ? BORDER : STAFF_BORDER[colIdx % STAFF_BORDER.length]}`, zIndex: 2, boxSizing: 'border-box', opacity: holding?.id === a.id ? 0.3 : isCancelled ? 0.5 : 1, outline: holding?.id === a.id ? `2px dashed ${GOLD}` : 'none' }}>
                     <div style={{ fontSize: 12, fontWeight: 700, color: WALNUT, lineHeight: 1.2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                       {client ? `${client.first_name} ${client.last_name || ''}` : /Couples partner/.test(`${a.notes || ''} ${a.staff_notes || ''}`) ? 'Guest 2 — add details' : 'Guest'}
                       <span style={{ fontWeight: 400, color: SAGE, marginLeft: 6 }} title={[a.booked_online ? 'Booked online' : '', Number(a.deposit_paid) > 0 ? 'Deposit paid' : '', (a.staff_notes || '').includes('CHECK:') ? 'Needs checking' : ''].filter(Boolean).join(' · ')}>
@@ -2398,6 +2521,7 @@ function AdminCalendar({ staff, categories, allAddons }) {
           onClose={() => setSelectedAppt(null)}
           onStatusChange={() => { setSelectedAppt(null); fetchAppts() }}
           onBookNext={(c) => { setSelectedAppt(null); setModal({ date: viewDate, hour: 10, minute: 0, staffId: selectedAppt.staff_id, prefill: c }) }}
+          onReschedule={(a) => { setSelectedAppt(null); setHolding(a); setPendingMove(null); setMoveErr('') }}
         />
       )}
     </div>
@@ -2726,7 +2850,7 @@ function AddAppointmentModal({ date, hour, minute, preStaffId, staff, allService
 }
 
 // ── Appointment Detail Modal ──────────────────────────────────────────────────
-function ApptDetailModal({ appt, staff, allServices, onClose, onStatusChange, onBookNext }) {
+function ApptDetailModal({ appt, staff, allServices, onClose, onStatusChange, onBookNext, onReschedule }) {
   const [isNew, setIsNew] = useState(false)
   const [confirmCancel, setConfirmCancel] = useState(false)
   useEffect(() => {
@@ -2974,7 +3098,7 @@ function ApptDetailModal({ appt, staff, allServices, onClose, onStatusChange, on
           {!done && (
             <div style={{ display: 'flex', gap: 8, margin: '12px 0 6px', flexWrap: 'wrap' }}>
               <button style={{ ...S.adminSmBtn, padding: '6px 14px', fontSize: 13 }} onClick={() => setMode('edit')}>Edit</button>
-              <button style={{ ...S.adminSmBtn, padding: '6px 14px', fontSize: 13 }} onClick={() => setMode('edit')}>Reschedule</button>
+              <button style={{ ...S.adminSmBtn, padding: '6px 14px', fontSize: 13 }} onClick={() => onReschedule ? onReschedule(apptData) : setMode('edit')}>Reschedule</button>
               {onBookNext && client && <button style={{ ...S.adminSmBtn, padding: '6px 14px', fontSize: 13 }} onClick={() => onBookNext(client)}>Book next</button>}
               <button style={{ ...S.adminSmBtn, padding: '6px 14px', fontSize: 13, color: '#c0392b', borderColor: confirmCancel ? '#c0392b' : BORDER }}
                 onClick={() => confirmCancel ? updateStatus('cancelled') : setConfirmCancel(true)}>
