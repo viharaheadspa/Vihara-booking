@@ -2333,7 +2333,9 @@ function AdminCalendar({ staff, categories, allAddons }) {
               {appts.filter(a => a.staff_id === s.id && !isBusy(a)).map(a => {
                 const top = apptTop(a)
                 const height = apptHeight(a)
-                const svc = a.appointment_services?.[0]
+                const svcRows = (a.appointment_services || []).slice().sort((x, y) => (x.sort_order || 0) - (y.sort_order || 0))
+                const svc = svcRows.find(x => !x.service_name?.startsWith('Add-on: ')) || svcRows[0]
+                const addons = svcRows.filter(x => x.service_name?.startsWith('Add-on: ')).map(x => x.service_name.replace('Add-on: ', ''))
                 const client = a.clients
                 const isCancelled = a.status === 'cancelled' || a.status === 'no_show'
                 return (
@@ -2346,6 +2348,11 @@ function AdminCalendar({ staff, categories, allAddons }) {
                       </span>
                     </div>
                     {height > (compact ? 30 : 38) && <div style={{ fontSize: 11, color: '#555', marginTop: compact ? 0 : 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{svc?.service_name}</div>}
+                    {addons.length > 0 && (
+                      <div title={'Add-ons: ' + addons.join(', ')} style={{ display: 'inline-block', maxWidth: '100%', marginTop: 2, padding: '0 6px', borderRadius: 6, background: WALNUT, color: WHITE, fontSize: 10, fontWeight: 700, lineHeight: '15px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', boxSizing: 'border-box' }}>
+                        + {addons.join(' + ')}
+                      </div>
+                    )}
                     {height > 58 && <div style={{ fontSize: 11, color: GOLD, fontWeight: 600, marginTop: 2 }}>${a.total_price}</div>}
                   </div>
                 )
@@ -2856,6 +2863,10 @@ function ApptDetailModal({ appt, staff, allServices, onClose, onStatusChange, on
   }
   const smsBody = `Hi ${clientName.split(' ')[0]}, your ${serviceName} at Vihara Head Spa is confirmed for ${dateLabel} at ${timeLabel}. Pay securely here: ${payUrl} — ref ${ref}. See you soon!`
 
+  if (mode === 'checkout') {
+    return <CheckoutModal appt={apptData} clientName={clientName} onBack={() => setMode('view')} onDone={onStatusChange} />
+  }
+
   if (mode === 'edit') {
     return (
       <div style={S.modalOverlay}>
@@ -2956,7 +2967,9 @@ function ApptDetailModal({ appt, staff, allServices, onClose, onStatusChange, on
 
         <div style={{ padding: '14px 22px' }}>
           <div style={{ fontSize: 16, fontWeight: 700, color: WALNUT, marginBottom: 2 }}>{services[0]?.service_name || serviceName}</div>
-          {services.slice(1).map((x, k) => <div key={k} style={{ fontSize: 13, color: SAGE }}>{x.service_name}</div>)}
+          {services.slice(1).map((x, k) => x.service_name?.startsWith('Add-on: ')
+            ? <div key={k} style={{ display: 'inline-block', margin: '4px 6px 0 0', padding: '2px 10px', borderRadius: 8, background: WALNUT, color: WHITE, fontSize: 13, fontWeight: 600 }}>+ Add-on: {x.service_name.replace('Add-on: ', '')}{x.duration_mins ? ` · ${x.duration_mins} min` : ''}</div>
+            : <div key={k} style={{ fontSize: 13, color: SAGE }}>{x.service_name}</div>)}
 
           {!done && (
             <div style={{ display: 'flex', gap: 8, margin: '12px 0 6px', flexWrap: 'wrap' }}>
@@ -3019,6 +3032,12 @@ function ApptDetailModal({ appt, staff, allServices, onClose, onStatusChange, on
         </div>
 
         <div style={{ padding: '0 22px 22px' }}>
+          {!done && (
+            <button onClick={() => setMode('checkout')}
+              style={{ width: '100%', padding: '13px 0', marginBottom: 10, borderRadius: 8, border: 'none', background: WALNUT, color: WHITE, fontSize: 15, fontWeight: 700, cursor: 'pointer', fontFamily: 'inherit', letterSpacing: 0.3 }}>
+              Checkout
+            </button>
+          )}
           {!done ? (
             <div style={{ display: 'flex', border: `1px solid ${BORDER}`, borderRadius: 8, overflow: 'hidden' }}>
               <button style={{ flex: 1, padding: '10px 0', background: CREAM, border: 'none', borderRight: `1px solid ${BORDER}`, cursor: 'pointer', color: WALNUT, fontSize: 14 }} onClick={() => updateStatus('completed')}>Completed</button>
@@ -3030,6 +3049,149 @@ function ApptDetailModal({ appt, staff, allServices, onClose, onStatusChange, on
               <button style={{ ...S.adminSmBtn, marginLeft: 'auto' }} onClick={() => updateStatus('confirmed')}>Undo — back to confirmed</button>
             </div>
           )}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+// ── Checkout (take payment on the day, like Timely) ───────────────────────────
+const PAY_METHODS = [['card', 'Card (EFTPOS)'], ['cash', 'Cash'], ['gift_card', 'Gift card'], ['bank_transfer', 'Bank transfer']]
+const cmoney = (n) => `$${Number(n || 0).toFixed(2)}`
+
+function CheckoutModal({ appt, clientName, onBack, onDone }) {
+  const items = (appt.appointment_services || []).slice().sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0))
+  const total = Number(appt.total_price || 0)
+  const alreadyPaid = Number(appt.deposit_paid || 0)
+  const [discount, setDiscount] = useState('')
+  const [pays, setPays] = useState([])            // [{ method, amount, code }]
+  const [method, setMethod] = useState('card')
+  const [amount, setAmount] = useState('')
+  const [code, setCode] = useState('')
+  const [error, setError] = useState('')
+  const [saving, setSaving] = useState(false)
+
+  const disc = Math.min(Math.max(0, Number(discount) || 0), total)
+  const takenNow = pays.reduce((t, p) => t + p.amount, 0)
+  const toPay = Math.max(0, Math.round((total - disc - alreadyPaid - takenNow) * 100) / 100)
+  useEffect(() => { setAmount(toPay ? toPay.toFixed(2) : '') }, [toPay])
+
+  const addPayment = async () => {
+    setError('')
+    let amt = Math.round((Number(amount) || 0) * 100) / 100
+    if (amt <= 0) { setError('Please enter an amount.'); return }
+    if (amt > toPay) amt = toPay
+    if (method === 'gift_card') {
+      const c = code.trim().toUpperCase()
+      if (!c) { setError('Please enter the gift card code.'); return }
+      const { data: gc } = await supabase.from('gift_cards').select('id, code, remaining, is_active').ilike('code', c).maybeSingle()
+      if (!gc) { setError(`No gift card found with code ${c}.`); return }
+      const left = Number(gc.remaining) - pays.filter(p => p.giftId === gc.id).reduce((t, p) => t + p.amount, 0)
+      if (left <= 0) { setError(`Gift card ${gc.code} has no balance left.`); return }
+      if (amt > left) amt = Math.round(left * 100) / 100
+      setPays(p => [...p, { method, amount: amt, code: gc.code, giftId: gc.id, giftLeft: left - amt }])
+      setCode('')
+    } else {
+      setPays(p => [...p, { method, amount: amt }])
+    }
+  }
+
+  const complete = async () => {
+    setError(''); setSaving(true)
+    try {
+      const newTotal = Math.round((total - disc) * 100) / 100
+      const newPaid = Math.round((alreadyPaid + takenNow) * 100) / 100
+      let { data: inv } = await supabase.from('invoices').select('id, subtotal').eq('appointment_id', appt.id).order('issued_at', { ascending: true }).limit(1).maybeSingle()
+      if (!inv) {
+        const { data: ni, error: iErr } = await supabase.from('invoices').insert({ appointment_id: appt.id, client_id: appt.client_id, subtotal: total, total, amount_paid: alreadyPaid, status: 'unpaid' }).select('id, subtotal').single()
+        if (iErr) throw iErr
+        inv = ni
+      }
+      if (pays.length) {
+        const { error: pErr } = await supabase.from('payments').insert(pays.map(p => ({
+          invoice_id: inv.id, amount: p.amount, method: p.method,
+          reference: p.code ? `Gift card ${p.code}` : 'Checkout',
+        })))
+        if (pErr) throw pErr
+      }
+      for (const p of pays.filter(x => x.giftId)) {
+        const { data: gc } = await supabase.from('gift_cards').select('remaining').eq('id', p.giftId).single()
+        const remaining = Math.max(0, Number(gc.remaining) - p.amount)
+        await supabase.from('gift_cards').update({ remaining, is_active: remaining > 0 }).eq('id', p.giftId)
+      }
+      const fullyPaid = newPaid >= newTotal - 0.005
+      const { error: invErr } = await supabase.from('invoices').update({
+        discount: disc, total: newTotal, amount_paid: newPaid,
+        status: fullyPaid ? 'paid' : 'unpaid', paid_at: fullyPaid ? new Date().toISOString() : null,
+      }).eq('id', inv.id)
+      if (invErr) throw invErr
+      const { error: aErr } = await supabase.from('appointments').update({
+        total_price: newTotal, deposit_paid: newPaid, status: 'completed',
+      }).eq('id', appt.id)
+      if (aErr) throw aErr
+      onDone()
+    } catch (e) { setError(`Something went wrong: ${e?.message || 'unknown error'}`) }
+    finally { setSaving(false) }
+  }
+
+  const row = (label, value, opts = {}) => (
+    <div style={{ display: 'flex', justifyContent: 'space-between', padding: '7px 0', fontSize: opts.big ? 16 : 14, fontWeight: opts.big ? 700 : 400, color: opts.color || WALNUT }}>
+      <span>{label}</span><span>{value}</span>
+    </div>
+  )
+
+  return (
+    <div style={S.modalOverlay}>
+      <div style={{ ...S.modal, maxWidth: 460 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+          <h3 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: WALNUT, fontFamily: "'Cormorant Garamond', Georgia, serif" }}>Checkout</h3>
+          <button style={S.modalClose} onClick={onBack}>✕</button>
+        </div>
+        <div style={{ fontSize: 14, color: SAGE, marginBottom: 14 }}>{clientName}</div>
+
+        <div style={{ borderTop: `1px solid ${BORDER}`, borderBottom: `1px solid ${BORDER}`, padding: '6px 0' }}>
+          {items.map((x, k) => row(x.service_name, cmoney(x.price)))}
+          {items.length === 0 && row('Appointment', cmoney(total))}
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 0', fontSize: 14, color: WALNUT }}>
+          <span>Discount ($)</span>
+          <input style={{ ...S.input, width: 110, textAlign: 'right', margin: 0 }} inputMode="decimal" value={discount} onChange={e => setDiscount(e.target.value)} placeholder="0.00" />
+        </div>
+        {row('Total', cmoney(total - disc), { big: true })}
+        {alreadyPaid > 0 && row('Already paid (deposit)', `− ${cmoney(alreadyPaid)}`, { color: SAGE })}
+        {pays.map((p, k) => (
+          <div key={k} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '5px 0', fontSize: 14, color: SAGE }}>
+            <span>{PAY_METHODS.find(m => m[0] === p.method)?.[1]}{p.code ? ` ${p.code} (${cmoney(p.giftLeft)} left after)` : ''}</span>
+            <span>− {cmoney(p.amount)} <button onClick={() => setPays(ps => ps.filter((_, j) => j !== k))} style={{ border: 'none', background: 'none', color: '#c0392b', cursor: 'pointer', fontSize: 13 }}>remove</button></span>
+          </div>
+        ))}
+        {row('To pay', cmoney(toPay), { big: true, color: toPay > 0 ? GOLD : SAGE })}
+
+        {toPay > 0 && (
+          <div style={{ background: CREAM, borderRadius: 10, padding: 14, marginTop: 10 }}>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
+              {PAY_METHODS.map(([m, label]) => (
+                <button key={m} onClick={() => setMethod(m)}
+                  style={{ padding: '7px 12px', borderRadius: 8, border: `1.5px solid ${method === m ? WALNUT : BORDER}`, background: method === m ? WALNUT : WHITE, color: method === m ? WHITE : WALNUT, cursor: 'pointer', fontSize: 13, fontFamily: 'inherit' }}>{label}</button>
+              ))}
+            </div>
+            {method === 'gift_card' && (
+              <input style={{ ...S.input, marginBottom: 8 }} value={code} onChange={e => setCode(e.target.value)} placeholder="Gift card code" />
+            )}
+            <div style={{ display: 'flex', gap: 8 }}>
+              <input style={{ ...S.input, flex: 1, margin: 0 }} inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} />
+              <button style={{ ...S.primaryBtn, padding: '8px 16px', fontSize: 13 }} onClick={addPayment}>Add payment</button>
+            </div>
+            <div style={{ fontSize: 12, color: SAGE, marginTop: 6 }}>For card, put it through the EFTPOS machine first, then add it here. You can split between methods.</div>
+          </div>
+        )}
+
+        {error && <div style={{ color: '#c0392b', fontSize: 13, marginTop: 10, padding: '8px 12px', background: '#fdf0ee', borderRadius: 8 }}>{error}</div>}
+        <div style={{ display: 'flex', gap: 10, marginTop: 18 }}>
+          <button style={{ ...S.ghostBtn, flex: 1 }} onClick={onBack} disabled={saving}>Back</button>
+          <button style={{ ...S.primaryBtn, flex: 2, opacity: saving || toPay > 0 ? 0.5 : 1 }} onClick={complete} disabled={saving || toPay > 0}>
+            {saving ? 'Saving…' : toPay > 0 ? `${cmoney(toPay)} still to pay` : 'Complete checkout'}
+          </button>
         </div>
       </div>
     </div>
