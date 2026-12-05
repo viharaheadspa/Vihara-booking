@@ -2511,10 +2511,12 @@ function AdminCalendar({ staff, categories, allAddons }) {
                 const addons = svcRows.filter(x => x.service_name?.startsWith('Add-on: ')).map(x => x.service_name.replace('Add-on: ', ''))
                 const client = a.clients
                 const isCancelled = a.status === 'cancelled' || a.status === 'no_show'
+                const isDone = a.status === 'completed'
                 return (
                   <div key={a.id} onClick={() => setSelectedAppt(a)}
-                    style={{ position: 'absolute', top, left: 3, right: 3, height, background: isCancelled ? '#F5F5F5' : STAFF_COLORS[colIdx % STAFF_COLORS.length], borderRadius: 7, padding: compact ? '2px 6px' : '5px 8px', cursor: 'pointer', overflow: 'hidden', border: `1.5px solid ${isCancelled ? BORDER : STAFF_BORDER[colIdx % STAFF_BORDER.length]}`, zIndex: 2, boxSizing: 'border-box', opacity: holding?.id === a.id ? 0.3 : isCancelled ? 0.5 : 1, outline: holding?.id === a.id ? `2px dashed ${GOLD}` : 'none' }}>
+                    style={{ position: 'absolute', top, left: 3, right: 3, height, background: isCancelled ? '#F5F5F5' : isDone ? '#E7E4E0' : STAFF_COLORS[colIdx % STAFF_COLORS.length], borderRadius: 7, padding: compact ? '2px 6px' : '5px 8px', cursor: 'pointer', overflow: 'hidden', border: `1.5px solid ${isCancelled ? BORDER : isDone ? '#CFC9C2' : STAFF_BORDER[colIdx % STAFF_BORDER.length]}`, zIndex: 2, boxSizing: 'border-box', opacity: holding?.id === a.id ? 0.3 : isCancelled ? 0.5 : 1, outline: holding?.id === a.id ? `2px dashed ${GOLD}` : 'none' }}>
                     <div style={{ fontSize: 12, fontWeight: 700, color: WALNUT, lineHeight: 1.2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {isDone && <span style={{ color: '#6B8F71', marginRight: 4 }} title="Completed">✓</span>}
                       {client ? `${client.first_name} ${client.last_name || ''}` : /Couples partner/.test(`${a.notes || ''} ${a.staff_notes || ''}`) ? 'Guest 2 — add details' : 'Guest'}
                       <span style={{ fontWeight: 400, color: SAGE, marginLeft: 6 }} title={[a.booked_online ? 'Booked online' : '', Number(a.deposit_paid) > 0 ? 'Deposit paid' : '', (a.staff_notes || '').includes('CHECK:') ? 'Needs checking' : ''].filter(Boolean).join(' · ')}>
                         {a.booked_online ? '☁' : ''}{Number(a.deposit_paid) > 0 ? ' $' : ''}{(a.staff_notes || '').includes('CHECK:') ? ' ⚠' : ''}
