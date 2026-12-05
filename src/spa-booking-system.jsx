@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useRef } from 'react'
 import { createClient } from '@supabase/supabase-js'
-import { DEFAULT_ADDONS, DEFAULT_CATEGORIES, DEFAULT_STAFF, DEFAULT_SETTINGS, ROSTER, hoursFor, offeredAt, isRostered, worksAt, applyCatalogue } from './catalogue.js'
+import { DEFAULT_ADDONS, DEFAULT_CATEGORIES, DEFAULT_STAFF, DEFAULT_SETTINGS, ROSTER, hoursFor, offeredAt, isRostered, worksAt, isClosed, applyCatalogue } from './catalogue.js'
 import { melOffset } from './time.js'
 import { isEmail, isPhone } from './validate.js'
 
@@ -2296,16 +2296,18 @@ function MonthPicker({ value, onPick }) {
 const BUSY_TAG = '[Busy time]'
 const isBusy = (a) => !a.client_id && (a.staff_notes || '').startsWith(BUSY_TAG)
 
-function AdminCalendar({ staff, categories, allAddons }) {
+function AdminCalendar({ staff: allStaff, categories, allAddons }) {
   const allServices = categories?.flatMap(c => c.services.filter(s => !s.couples)) || []
   const [viewDate, setViewDate] = useState(new Date())
-  const [appts, setAppts] = useState([])
+  const [allAppts, setAppts] = useState([])
   const [loading, setLoading] = useState(false)
   const [modal, setModal] = useState(null)       // { date, hour, minute, staffId }
   const [selectedAppt, setSelectedAppt] = useState(null)
   const [slotMenu, setSlotMenu] = useState(null)     // { date, hour, minute, staffId, x, y }
   const [busyModal, setBusyModal] = useState(null)   // { date, hour, minute, staffId } or { appt }
   const [pickerOpen, setPickerOpen] = useState(false)
+  const [calLoc, setCalLocState] = useState(() => { try { return localStorage.getItem('vihara-cal-loc') || LOCATIONS[0].id } catch { return LOCATIONS[0].id } })
+  const setCalLoc = (id) => { setCalLocState(id); try { localStorage.setItem('vihara-cal-loc', id) } catch {} }
   // Reschedule: the appointment sits in the holding area until it's dropped on a new time
   const [holding, setHolding] = useState(null)        // the appointment being moved
   const [pendingMove, setPendingMove] = useState(null) // { staffId, hour, minute }
@@ -2331,6 +2333,11 @@ function AdminCalendar({ staff, categories, allAddons }) {
   const hours = Array.from({ length: END_H - START_H }, (_, i) => START_H + i)
 
   const dateStr = viewDate.toLocaleDateString('en-CA')
+  // Only this location's bookings, and the therapists working here today (or with bookings here)
+  const appts = allAppts.filter(a => a.location_id === calLoc)
+  const rosteredHere = allStaff.filter(s => isRostered(s.id, calLoc, dateStr) || appts.some(a => a.staff_id === s.id))
+  const staff = rosteredHere.length ? rosteredHere : allStaff.filter(s => worksAt(s.id, calLoc))
+  const nobodyRostered = rosteredHere.length === 0
 
   const fetchAppts = () => {
     if (!supabase) return
@@ -2377,6 +2384,13 @@ function AdminCalendar({ staff, categories, allAddons }) {
         </div>
         {loading && <span style={{ fontSize: 12, color: SAGE }}>Loading…</span>}
         <div style={{ display: 'flex', border: `1px solid ${BORDER}`, borderRadius: 8, overflow: 'hidden', marginLeft: 'auto' }}>
+          {LOCATIONS.map(l => (
+            <button key={l.id} onClick={() => setCalLoc(l.id)}
+              style={{ padding: '6px 14px', fontSize: 13, fontWeight: 700, border: 'none', cursor: 'pointer', fontFamily: 'inherit',
+                background: calLoc === l.id ? WALNUT : WHITE, color: calLoc === l.id ? WHITE : WALNUT }}>{l.name}</button>
+          ))}
+        </div>
+        <div style={{ display: 'flex', border: `1px solid ${BORDER}`, borderRadius: 8, overflow: 'hidden' }}>
           {[['day', 'Whole day'], ['medium', 'Medium'], ['large', 'Large']].map(([z, label]) => (
             <button key={z} onClick={() => setZoom(z)}
               style={{ padding: '6px 12px', fontSize: 12, border: 'none', cursor: 'pointer', fontFamily: 'inherit',
@@ -2406,7 +2420,7 @@ function AdminCalendar({ staff, categories, allAddons }) {
             const s0 = as.getHours() * 60 + as.getMinutes(), e0 = ae.getHours() * 60 + ae.getMinutes()
             return startMin < e0 && startMin + hMins > s0
           })())
-          const rostered = LOCATIONS.some(l => isRostered(pendingMove.staffId, l.id, dateStr))
+          const rostered = isRostered(pendingMove.staffId, calLoc, dateStr)
           confirm = { who, clash, rostered, label: `${viewDate.toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' })} at ${fmtTime(pendingMove.hour, pendingMove.minute)} with ${who?.name || 'staff'}` }
         }
         return (
@@ -2440,7 +2454,7 @@ function AdminCalendar({ staff, categories, allAddons }) {
                   try {
                     const startISO = new Date(`${dateStr}T${String(pendingMove.hour).padStart(2, '0')}:${String(pendingMove.minute).padStart(2, '0')}:00${melOffset(dateStr)}`).toISOString()
                     const endISO = new Date(new Date(startISO).getTime() + hMins * 60000).toISOString()
-                    const loc = LOCATIONS.find(l => isRostered(pendingMove.staffId, l.id, dateStr))?.id || holding.location_id
+                    const loc = calLoc
                     const { error } = await supabase.from('appointments').update({ start_time: startISO, end_time: endISO, staff_id: pendingMove.staffId, location_id: loc }).eq('id', holding.id)
                     if (error) throw error
                     setHolding(null); setPendingMove(null); fetchAppts()
@@ -2452,6 +2466,12 @@ function AdminCalendar({ staff, categories, allAddons }) {
           </div>
         )
       })()}
+
+      {nobodyRostered && (
+        <div style={{ fontSize: 13, color: SAGE, margin: '-8px 0 12px' }}>
+          {LOCATIONS.find(l => l.id === calLoc)?.name} isn't open or has no one rostered on this day{isClosed(dateStr) ? ' (closed period)' : ''}. Showing everyone who works here.
+        </div>
+      )}
 
       {/* Calendar */}
       <div style={{ background: WHITE, borderRadius: 10, border: `1px solid ${BORDER}`, overflowX: 'auto' }}>
@@ -2567,7 +2587,7 @@ function AdminCalendar({ staff, categories, allAddons }) {
         </div>
       )}
       {busyModal && (
-        <BusyTimeModal {...busyModal} staff={staff}
+        <BusyTimeModal {...busyModal} staff={staff} locationId={calLoc}
           onClose={() => setBusyModal(null)}
           onSaved={() => { setBusyModal(null); fetchAppts() }}
         />
@@ -2575,7 +2595,7 @@ function AdminCalendar({ staff, categories, allAddons }) {
       {modal && (
         <AddAppointmentModal
           date={modal.date} hour={modal.hour} minute={modal.minute}
-          preStaffId={modal.staffId} staff={staff} allServices={allServices} allAddons={allAddons || []}
+          preStaffId={modal.staffId} staff={staff} allServices={allServices} allAddons={allAddons || []} locationId={calLoc}
           prefill={modal.prefill}
           onClose={() => setModal(null)}
           onSaved={() => { setModal(null); fetchAppts() }}
@@ -2596,7 +2616,7 @@ function AdminCalendar({ staff, categories, allAddons }) {
 
 // ── Busy time (breaks, lunch, admin) ─────────────────────────────────────────
 // Saved as an appointment with no client, so online booking can't use that time.
-function BusyTimeModal({ appt, date, hour, minute, staffId, staff, onClose, onSaved }) {
+function BusyTimeModal({ appt, date, hour, minute, staffId, staff, locationId, onClose, onSaved }) {
   const editing = !!appt
   const start0 = editing ? new Date(appt.start_time) : null
   const [label, setLabel] = useState(editing ? (appt.notes || 'Break') : 'Lunch')
@@ -2615,7 +2635,7 @@ function BusyTimeModal({ appt, date, hour, minute, staffId, staff, onClose, onSa
     setBusy(true); setErr('')
     const startISO = new Date(`${dayStr}T${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:00${melOffset(dayStr)}`).toISOString()
     const endISO = new Date(new Date(startISO).getTime() + mins * 60000).toISOString()
-    const loc = LOCATIONS.find(l => isRostered(who, l.id, dayStr))?.id || LOCATIONS[0].id
+    const loc = editing ? appt.location_id : (locationId || LOCATIONS.find(l => isRostered(who, l.id, dayStr))?.id || LOCATIONS[0].id)
     const row = { staff_id: who, location_id: loc, start_time: startISO, end_time: endISO, duration_mins: mins,
       notes: label.trim() || 'Busy', staff_notes: BUSY_TAG, status: 'confirmed', total_price: 0, deposit_paid: 0, booked_online: false, client_id: null }
     const { error } = editing
@@ -2681,7 +2701,7 @@ function BusyTimeModal({ appt, date, hour, minute, staffId, staff, onClose, onSa
 }
 
 // ── Add Appointment Modal ─────────────────────────────────────────────────────
-function AddAppointmentModal({ date, hour, minute, preStaffId, staff, allServices, allAddons, prefill, onClose, onSaved }) {
+function AddAppointmentModal({ date, hour, minute, preStaffId, staff, allServices, allAddons, prefill, locationId, onClose, onSaved }) {
   const [firstName, setFirstName] = useState(prefill?.first_name || '')
   const [lastName,  setLastName]  = useState(prefill?.last_name || '')
   const [email,     setEmail]     = useState(prefill?.email || '')
@@ -2743,7 +2763,7 @@ function AddAppointmentModal({ date, hour, minute, preStaffId, staff, allService
         }
 
         const { data: appt, error: aErr } = await supabase.from('appointments').insert({
-          location_id: selectedLocation?.id ?? '00000000-0000-0000-0000-000000000001',
+          location_id: locationId || LOCATIONS[0].id,
           client_id: clientId, staff_id: staffId || null,
           start_time: startISO, end_time: endISO,
           duration_mins: totalDuration, total_price: totalPrice,
