@@ -3266,19 +3266,26 @@ function CheckoutModal({ appts, onBack, onDone }) {
   const [code, setCode] = useState('')
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
+  const [change, setChange] = useState(0)          // cash change to hand back
 
   const r2 = (n) => Math.round(n * 100) / 100
   const disc = Math.min(Math.max(0, Number(discount) || 0), total)
+  const pays_ = pays
   const takenNow = pays.reduce((t, p) => t + p.amount, 0)
   const toPay = Math.max(0, r2(total - disc - alreadyPaid - takenNow))
   useEffect(() => { setAmount(toPay ? toPay.toFixed(2) : '') }, [toPay])
 
-  const addPayment = async () => {
+  // Tapping a payment method takes the amount shown. If that covers the bill it completes
+  // straight away — except cash with change, which waits so the change can be handed over.
+  const addPayment = async (m = method) => {
     setError('')
     let amt = r2(Number(amount) || 0)
     if (amt <= 0) { setError('Please enter an amount.'); return }
-    if (amt > toPay) amt = toPay
-    if (method === 'gift_card') {
+    let newChange = 0
+    if (m === 'cash' && amt > toPay) { newChange = r2(amt - toPay); amt = toPay }
+    if (m !== 'cash' && amt > toPay) amt = toPay
+    let entry
+    if (m === 'gift_card') {
       const c = code.trim().toUpperCase()
       if (!c) { setError('Please enter the gift card code.'); return }
       const { data: gc } = await supabase.from('gift_cards').select('id, code, remaining, is_active').ilike('code', c).maybeSingle()
@@ -3286,14 +3293,19 @@ function CheckoutModal({ appts, onBack, onDone }) {
       const left = Number(gc.remaining) - pays.filter(p => p.giftId === gc.id).reduce((t, p) => t + p.amount, 0)
       if (left <= 0) { setError(`Gift card ${gc.code} has no balance left.`); return }
       if (amt > left) amt = r2(left)
-      setPays(p => [...p, { method, amount: amt, code: gc.code, giftId: gc.id, giftLeft: left - amt }])
+      entry = { method: m, amount: amt, code: gc.code, giftId: gc.id, giftLeft: left - amt }
       setCode('')
     } else {
-      setPays(p => [...p, { method, amount: amt }])
+      entry = { method: m, amount: amt, ...(m === 'cash' ? { tendered: r2(amt + newChange) } : {}) }
     }
+    const next = [...pays, entry]
+    setPays(next)
+    if (newChange) setChange(c => r2(c + newChange))
+    const remaining = Math.max(0, r2(total - disc - alreadyPaid - next.reduce((t, p) => t + p.amount, 0)))
+    if (remaining === 0 && !newChange && !change) complete(next)
   }
 
-  const complete = async () => {
+  const complete = async (pays = pays_) => {
     setError(''); setSaving(true)
     try {
       // Share the discount across guests by price, then work out what each guest still owes
@@ -3380,36 +3392,44 @@ function CheckoutModal({ appts, onBack, onDone }) {
         {alreadyPaid > 0 && row('Already paid (deposit)', `− ${cmoney(alreadyPaid)}`, { color: SAGE })}
         {pays.map((p, k) => (
           <div key={k} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '5px 0', fontSize: 14, color: SAGE }}>
-            <span>{PAY_METHODS.find(m => m[0] === p.method)?.[1]}{p.code ? ` ${p.code} (${cmoney(p.giftLeft)} left after)` : ''}</span>
-            <span>− {cmoney(p.amount)} <button onClick={() => setPays(ps => ps.filter((_, j) => j !== k))} style={{ border: 'none', background: 'none', color: '#c0392b', cursor: 'pointer', fontSize: 13 }}>remove</button></span>
+            <span>{PAY_METHODS.find(m => m[0] === p.method)?.[1]}{p.code ? ` ${p.code} (${cmoney(p.giftLeft)} left after)` : ''}{p.tendered > p.amount ? ` — given ${cmoney(p.tendered)}` : ''}</span>
+            <span>− {cmoney(p.amount)} <button onClick={() => { setPays(ps => ps.filter((_, j) => j !== k)); if (p.tendered > p.amount) setChange(c => Math.max(0, r2(c - (p.tendered - p.amount)))) }} style={{ border: 'none', background: 'none', color: '#c0392b', cursor: 'pointer', fontSize: 13 }}>remove</button></span>
           </div>
         ))}
         {row('To pay', cmoney(toPay), { big: true, color: toPay > 0 ? GOLD : SAGE })}
 
         {toPay > 0 && (
           <div style={{ background: CREAM, borderRadius: 10, padding: 14, marginTop: 10 }}>
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
-              {PAY_METHODS.map(([m, label]) => (
-                <button key={m} onClick={() => setMethod(m)}
-                  style={{ padding: '7px 12px', borderRadius: 8, border: `1.5px solid ${method === m ? WALNUT : BORDER}`, background: method === m ? WALNUT : WHITE, color: method === m ? WHITE : WALNUT, cursor: 'pointer', fontSize: 13, fontFamily: 'inherit' }}>{label}</button>
+            <label style={{ fontSize: 12, color: SAGE, display: 'block', marginBottom: 4 }}>Amount (for cash, type what the client hands you)</label>
+            <input style={{ ...S.input, margin: '0 0 10px', fontSize: 18, fontWeight: 700, textAlign: 'right' }} inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} />
+            {Number(amount) > toPay && toPay > 0 && <div style={{ fontSize: 13, color: WALNUT, margin: '-4px 0 10px' }}>Cash: change will be <b>{cmoney(Number(amount) - toPay)}</b></div>}
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+              {[['card', 'EFTPOS'], ['cash', 'Cash'], ['bank_transfer', 'Bank transfer'], ['gift_card', 'Gift card']].map(([m, label]) => (
+                <button key={m} disabled={saving} onClick={() => { if (m === 'gift_card') { setMethod('gift_card') } else { setMethod(m); addPayment(m) } }}
+                  style={{ padding: '12px 8px', borderRadius: 8, border: `1.5px solid ${m === 'gift_card' && method === 'gift_card' ? WALNUT : BORDER}`, background: WHITE, color: WALNUT, cursor: 'pointer', fontSize: 14, fontWeight: 600, fontFamily: 'inherit' }}>{label}</button>
               ))}
             </div>
             {method === 'gift_card' && (
-              <input style={{ ...S.input, marginBottom: 8 }} value={code} onChange={e => setCode(e.target.value)} placeholder="Gift card code" />
+              <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+                <input style={{ ...S.input, flex: 1, margin: 0 }} value={code} onChange={e => setCode(e.target.value)} placeholder="Gift card code" />
+                <button style={{ ...S.primaryBtn, padding: '8px 16px', fontSize: 13 }} onClick={() => addPayment('gift_card')}>Use gift card</button>
+              </div>
             )}
-            <div style={{ display: 'flex', gap: 8 }}>
-              <input style={{ ...S.input, flex: 1, margin: 0 }} inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} />
-              <button style={{ ...S.primaryBtn, padding: '8px 16px', fontSize: 13 }} onClick={addPayment}>Add payment</button>
-            </div>
-            <div style={{ fontSize: 12, color: SAGE, marginTop: 6 }}>For card, put it through the EFTPOS machine first, then add it here. You can split between methods{guests.length > 1 ? ' — one payment can cover both guests' : ''}.</div>
+            <div style={{ fontSize: 12, color: SAGE, marginTop: 8 }}>Put card payments through the EFTPOS machine first, then tap EFTPOS. If the amount covers the bill, checkout completes straight away. To split, change the amount before tapping.{guests.length > 1 ? ' One payment can cover both guests.' : ''}</div>
           </div>
         )}
 
+        {change > 0 && (
+          <div style={{ marginTop: 12, padding: '14px 16px', borderRadius: 10, background: WALNUT, color: WHITE, textAlign: 'center' }}>
+            <div style={{ fontSize: 13, opacity: 0.8 }}>Give the client change of</div>
+            <div style={{ fontSize: 30, fontWeight: 700 }}>{cmoney(change)}</div>
+          </div>
+        )}
         {error && <div style={{ color: '#c0392b', fontSize: 13, marginTop: 10, padding: '8px 12px', background: '#fdf0ee', borderRadius: 8 }}>{error}</div>}
         <div style={{ display: 'flex', gap: 10, marginTop: 18 }}>
           <button style={{ ...S.ghostBtn, flex: 1 }} onClick={onBack} disabled={saving}>Back</button>
-          <button style={{ ...S.primaryBtn, flex: 2, opacity: saving || toPay > 0 ? 0.5 : 1 }} onClick={complete} disabled={saving || toPay > 0}>
-            {saving ? 'Saving…' : toPay > 0 ? `${cmoney(toPay)} still to pay` : guests.length > 1 ? 'Complete checkout for both' : 'Complete checkout'}
+          <button style={{ ...S.primaryBtn, flex: 2, opacity: saving || toPay > 0 ? 0.5 : 1 }} onClick={() => complete()} disabled={saving || toPay > 0}>
+            {saving ? 'Saving…' : toPay > 0 ? `${cmoney(toPay)} still to pay` : change > 0 ? 'Change given — complete checkout' : guests.length > 1 ? 'Complete checkout for both' : 'Complete checkout'}
           </button>
         </div>
       </div>
