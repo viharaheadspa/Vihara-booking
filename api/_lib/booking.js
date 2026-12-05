@@ -111,7 +111,6 @@ export function checkTimeAndStaff(b, q) {
   if (!b.customer.firstName || !b.customer.lastName) throw new BookingError('Please enter your first and last name.')
   if (!isEmail(b.customer.email)) throw new BookingError('Please check your email address.')
   if (!isPhone(b.customer.mobile)) throw new BookingError('Please check your mobile number.')
-  if (b.isCouples && !b.customer2.firstName) throw new BookingError("Please enter your partner's name.")
   const start = new Date(b.startISO)
   if (isNaN(start)) throw new BookingError('Please choose a time.')
   if (start.getTime() < Date.now() - 5 * 60 * 1000) throw new BookingError('That time has already passed. Please choose another.')
@@ -286,14 +285,23 @@ export async function saveBooking(b, q, { paymentIntentId = null, amountPaid = 0
   if (b.isCouples) {
     const priceEach = q.total / 2
     const c1 = await upsertClient(b.customer)
-    const c2 = await upsertClient(b.customer2)
+    // The second guest is optional (details can be taken on arrival), and never shares the
+    // first guest's client record
+    const sameEmail = b.customer2.email && b.customer.email &&
+      b.customer2.email.trim().toLowerCase() === b.customer.email.trim().toLowerCase()
+    const c2 = b.customer2.firstName
+      ? await upsertClient({ ...b.customer2, email: sameEmail ? '' : b.customer2.email })
+      : null
     const appt1 = await createAppointment({
       clientId: c1, staffId: b.staff1Id, price: priceEach, paid: credited / 2,
       notes: b.customer.notes, piId: paymentIntentId,
     })
     await createAppointment({
       clientId: c2, staffId: b.staff2Id, price: priceEach, paid: credited / 2,
-      notes: `Couples partner of booking ${refFor(appt1)}`, piId: null,
+      notes: b.customer2.firstName
+        ? `Couples partner of booking ${refFor(appt1)}`
+        : `Couples partner of booking ${refFor(appt1)} (guest of ${b.customer.firstName} ${b.customer.lastName}) — details to be added on arrival`,
+      piId: null,
     })
     ref = refFor(appt1)
   } else {

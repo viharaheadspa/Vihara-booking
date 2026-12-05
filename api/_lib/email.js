@@ -58,7 +58,7 @@ export async function sendConfirmation({ ref, b, q, amountPaid, staffName }) {
         <tr><td style="padding:6px 0;color:#8A7060">Where</td><td>Vihara ${esc(loc.name)}<br>${esc(loc.address)}</td></tr>
         ${staffName ? `<tr><td style="padding:6px 0;color:#8A7060">With</td><td>${esc(staffName)}</td></tr>` : ''}
         <tr><td style="padding:6px 0;color:#8A7060;vertical-align:top">Treatment</td><td>${items.join('<br>')}</td></tr>
-        ${b.isCouples ? `<tr><td style="padding:6px 0;color:#8A7060">Guests</td><td>${esc(cap(b.customer.firstName))} &amp; ${esc(cap(b.customer2.firstName))}</td></tr>` : ''}
+        ${b.isCouples ? `<tr><td style="padding:6px 0;color:#8A7060">Guests</td><td>${esc(cap(b.customer.firstName))} &amp; ${b.customer2.firstName ? esc(cap(b.customer2.firstName)) : 'guest'}</td></tr>` : ''}
         <tr><td style="padding:6px 0;color:#8A7060">Total</td><td>${money(q.total)}</td></tr>
         <tr><td style="padding:6px 0;color:#8A7060">Paid</td><td>${money(paid)}</td></tr>
         ${balance > 0 ? `<tr><td style="padding:6px 0;color:#8A7060">To pay on the day</td><td>${money(balance)}</td></tr>` : ''}

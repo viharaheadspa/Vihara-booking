@@ -495,9 +495,11 @@ export default function SpaBookingSystem() {
             customer2={customer2}
             setCustomer2={setCustomer2}
             onContinue={() => {
-              const ok = customer2.firstName && customer2.lastName && (!customer2.email || isEmail(customer2.email)) && (!customer2.mobile || isPhone(customer2.mobile))
+              const blank = !customer2.firstName && !customer2.lastName && !customer2.email && !customer2.mobile
+              const ok = blank || (customer2.firstName && (!customer2.email || isEmail(customer2.email)) && (!customer2.mobile || isPhone(customer2.mobile)))
               if (ok) setStep(6)
             }}
+            onSkip={() => setStep(6)}
             onBack={() => setStep(4)}
           />
         )}
@@ -977,14 +979,15 @@ function StepDetails({ customer, setCustomer, agreedToPolicy, setAgreedToPolicy,
 }
 
 // ── Step 5: Partner Details (couples only) ────────────────────────────────────
-function StepPartnerDetails({ customer2, setCustomer2, onContinue, onBack }) {
+function StepPartnerDetails({ customer2, setCustomer2, onContinue, onSkip, onBack }) {
   const update = (field) => (e) => setCustomer2(p => ({...p, [field]: e.target.value}))
-  const canContinue = customer2.firstName && customer2.lastName && (!customer2.email || isEmail(customer2.email)) && (!customer2.mobile || isPhone(customer2.mobile))
+  const canContinue = customer2.firstName && (!customer2.email || isEmail(customer2.email)) && (!customer2.mobile || isPhone(customer2.mobile))
+  const skip = () => { setCustomer2({ firstName: '', lastName: '', email: '', mobile: '' }); onSkip() }
 
   return (
     <div style={S.stepWrap}>
       <h2 style={S.stepTitle}>Your guest's details</h2>
-      <p style={S.stepSub}>Please enter the details of the person joining you</p>
+      <p style={S.stepSub}>Please enter the details of the person joining you — or, if you'd rather, we can take them when you arrive</p>
 
       <div style={S.formRow}>
         <div style={S.formField}>
@@ -992,7 +995,7 @@ function StepPartnerDetails({ customer2, setCustomer2, onContinue, onBack }) {
           <input style={S.input} value={customer2.firstName} onChange={update('firstName')} placeholder="First name" />
         </div>
         <div style={S.formField}>
-          <label style={S.fieldLabel}>Last name *</label>
+          <label style={S.fieldLabel}>Last name</label>
           <input style={S.input} value={customer2.lastName} onChange={update('lastName')} placeholder="Last name" />
         </div>
       </div>
@@ -1013,6 +1016,11 @@ function StepPartnerDetails({ customer2, setCustomer2, onContinue, onBack }) {
           disabled={!canContinue}
         >
           Continue
+        </button>
+      </div>
+      <div style={{ textAlign: 'center', marginTop: 14 }}>
+        <button onClick={skip} style={{ background: 'none', border: 'none', color: '#8B6F5E', textDecoration: 'underline', cursor: 'pointer', fontSize: 14, fontFamily: 'inherit' }}>
+          Skip — we'll give their details on arrival
         </button>
       </div>
     </div>
@@ -1245,9 +1253,13 @@ function StepPayment({
         {isCouples && (
           <div style={S.summarySection}>
             <div style={S.summaryLabel}>Guest 2</div>
-            <div style={S.summaryRow}><span>Name</span><span>{customer2.firstName} {customer2.lastName}</span></div>
-            <div style={S.summaryRow}><span>Email</span><span>{customer2.email}</span></div>
-            <div style={S.summaryRow}><span>Mobile</span><span>{customer2.mobile}</span></div>
+            {customer2.firstName ? (<>
+              <div style={S.summaryRow}><span>Name</span><span>{customer2.firstName} {customer2.lastName}</span></div>
+              {customer2.email && <div style={S.summaryRow}><span>Email</span><span>{customer2.email}</span></div>}
+              {customer2.mobile && <div style={S.summaryRow}><span>Mobile</span><span>{customer2.mobile}</span></div>}
+            </>) : (
+              <div style={S.summaryRow}><span>Details</span><span>To be added on arrival</span></div>
+            )}
           </div>
         )}
       </div>
@@ -2310,7 +2322,7 @@ function AdminCalendar({ staff, categories, allAddons }) {
                   <div key={a.id} onClick={() => setSelectedAppt(a)}
                     style={{ position: 'absolute', top, left: 4, right: 4, height, background: isCancelled ? '#F5F5F5' : STAFF_COLORS[colIdx % STAFF_COLORS.length], borderRadius: 7, padding: '5px 8px', cursor: 'pointer', overflow: 'hidden', border: `1.5px solid ${isCancelled ? BORDER : STAFF_BORDER[colIdx % STAFF_BORDER.length]}`, zIndex: 2, boxSizing: 'border-box', opacity: isCancelled ? 0.5 : 1 }}>
                     <div style={{ fontSize: 12, fontWeight: 700, color: WALNUT, lineHeight: 1.2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {client ? `${client.first_name} ${client.last_name || ''}` : 'Guest'}
+                      {client ? `${client.first_name} ${client.last_name || ''}` : /Couples partner/.test(`${a.notes || ''} ${a.staff_notes || ''}`) ? 'Guest 2 — add details' : 'Guest'}
                       <span style={{ fontWeight: 400, color: SAGE, marginLeft: 6 }} title={[a.booked_online ? 'Booked online' : '', Number(a.deposit_paid) > 0 ? 'Deposit paid' : '', (a.staff_notes || '').includes('CHECK:') ? 'Needs checking' : ''].filter(Boolean).join(' · ')}>
                         {a.booked_online ? '☁' : ''}{Number(a.deposit_paid) > 0 ? ' $' : ''}{(a.staff_notes || '').includes('CHECK:') ? ' ⚠' : ''}
                       </span>
@@ -2756,8 +2768,34 @@ function ApptDetailModal({ appt, staff, allServices, onClose, onStatusChange, on
       const endISO   = new Date(`${dateStr}T${String(Math.floor(endMin/60)).padStart(2,'0')}:${String(endMin%60).padStart(2,'0')}:00${melOffset(dateStr)}`).toISOString()
 
       if (supabase) {
-        // Update client
-        if (apptData.client_id) {
+        // Update client. If this booking has no client yet, or its client is shared with the
+        // other guest of a couples booking, give this guest their own client record instead of
+        // renaming the other guest.
+        const low = (x) => (x || '').trim().toLowerCase()
+        const nameChanged = !client || low(firstName) !== low(client.first_name) || low(lastName) !== low(client.last_name)
+        let shared = false
+        if (apptData.client_id && nameChanged) {
+          const { count } = await supabase.from('appointments').select('id', { count: 'exact', head: true })
+            .eq('client_id', apptData.client_id).eq('start_time', apptData.start_time).neq('id', apptData.id)
+          shared = (count || 0) > 0
+        }
+        if (!apptData.client_id || shared) {
+          // Don't copy the other guest's email or mobile onto this guest
+          const em = email.trim() && low(email) !== low(client?.email) ? email.trim() : null
+          const ph = mobile.trim() && mobile.replace(/\D/g, '') !== (client?.phone || '').replace(/\D/g, '') ? mobile.trim() : null
+          let newId = null
+          if (em) {
+            const { data: ex } = await supabase.from('clients').select('id').eq('email', em).maybeSingle()
+            if (ex) newId = ex.id
+          }
+          if (!newId) {
+            const { data: nc, error: cErr } = await supabase.from('clients').insert({ first_name: firstName.trim(), last_name: lastName.trim() || null, email: em, phone: ph }).select('id').single()
+            if (cErr) throw cErr
+            newId = nc.id
+          }
+          await supabase.from('appointments').update({ client_id: newId }).eq('id', apptData.id)
+          await supabase.from('invoices').update({ client_id: newId }).eq('appointment_id', apptData.id)
+        } else {
           await supabase.from('clients').update({ first_name: firstName.trim(), last_name: lastName.trim() || null, email: email.trim() || null, phone: mobile.trim() || null }).eq('id', apptData.client_id)
         }
         // Update appointment
@@ -2783,7 +2821,8 @@ function ApptDetailModal({ appt, staff, allServices, onClose, onStatusChange, on
   const ref = `VH${apptData.id.slice(-6).toUpperCase()}`
   const dateLabel = start.toLocaleDateString('en-AU', { weekday: 'long', day: 'numeric', month: 'long' })
   const timeLabel = fmtTime(start.getHours(), start.getMinutes())
-  const clientName = `${client?.first_name || ''} ${client?.last_name || ''}`.trim() || 'Guest'
+  const isPartnerNoDetails = !client && /Couples partner/.test(`${apptData.notes || ''} ${apptData.staff_notes || ''}`)
+  const clientName = `${client?.first_name || ''} ${client?.last_name || ''}`.trim() || (isPartnerNoDetails ? 'Guest 2' : 'Guest')
 
   const payUrl = `https://vihara-booking.vercel.app/pay/${ref}`
   const buildMailto = () => {
@@ -2890,6 +2929,11 @@ function ApptDetailModal({ appt, staff, allServices, onClose, onStatusChange, on
             {client?.phone && client?.email ? ' · ' : ''}
             {client?.email && <a href={`mailto:${client.email}`} style={{ color: SAGE }}>{client.email}</a>}
           </div>
+          {isPartnerNoDetails && (
+            <button onClick={() => setMode('edit')} style={{ marginTop: 8, padding: '6px 12px', borderRadius: 8, border: `1px solid ${GOLD}`, background: WHITE, color: WALNUT, cursor: 'pointer', fontSize: 13 }}>
+              Add guest 2's details
+            </button>
+          )}
         </div>
 
         <div style={{ padding: '14px 22px' }}>
