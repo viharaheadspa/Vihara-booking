@@ -3539,9 +3539,11 @@ function AddCheckoutItem({ open, setOpen, onAdd }) {
   const [from, setFrom] = useState('')
   const [email, setEmail] = useState('')
   const [err, setErr] = useState('')
-  useEffect(() => { setId(''); setName(''); setPrice(''); setTo(''); setFrom(''); setEmail(''); setErr('') }, [open])
+  const [vType, setVType] = useState('amount')    // gift voucher for an amount, or for a treatment
+  useEffect(() => { setId(''); setName(''); setPrice(''); setTo(''); setFrom(''); setEmail(''); setErr(''); setVType('amount') }, [open])
   const services = DEFAULT_CATEGORIES.filter(c => !c.couples).flatMap(c => c.services)
-  const list = open === 'service' ? services : open === 'addon' ? DEFAULT_ADDONS : []
+  const allTreatments = DEFAULT_CATEGORIES.flatMap(c => c.services.map(s => ({ ...s, catName: c.name })))
+  const list = open === 'service' ? services : open === 'addon' ? DEFAULT_ADDONS : (open === 'voucher' && vType === 'service') ? allTreatments : []
   const pick = (v) => { setId(v); const it = list.find(x => x.id === v); if (it) { setName(it.name); setPrice(String(it.price)) } }
   const chip = { padding: '6px 12px', borderRadius: 8, border: `1px solid ${BORDER}`, background: WHITE, color: WALNUT, cursor: 'pointer', fontSize: 13, fontFamily: 'inherit' }
   if (!open) return (
@@ -3553,9 +3555,11 @@ function AddCheckoutItem({ open, setOpen, onAdd }) {
   const add = () => {
     const amt = Math.round((Number(price) || 0) * 100) / 100
     if (open === 'voucher') {
+      if (vType === 'service' && !id) { setErr('Please choose the treatment.'); return }
       if (!(amt > 0)) { setErr('Please enter the voucher amount.'); return }
       if (email.trim() && !isEmail(email.trim())) { setErr('Please check the email address.'); return }
-      onAdd({ kind: 'voucher', name: 'Gift voucher', price: amt, to: to.trim(), from: from.trim(), email: email.trim() })
+      const nice = (x) => x.trim().replace(/(^|[\s'-])(\p{L})/gu, (m, p1, c) => p1 + c.toUpperCase())
+      onAdd({ kind: 'voucher', name: 'Gift voucher', price: amt, to: nice(to), from: nice(from), email: email.trim(), service: vType === 'service' ? name : '' })
       return
     }
     if (!name.trim()) { setErr(open === 'product' ? 'Please enter the product name.' : 'Please choose one.'); return }
@@ -3575,6 +3579,22 @@ function AddCheckoutItem({ open, setOpen, onAdd }) {
       )}
       {open === 'product' && <input style={{ ...box, marginBottom: 8 }} value={name} onChange={e => setName(e.target.value)} placeholder="Product name, e.g. scalp oil" />}
       {open === 'voucher' && (<>
+        <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
+          {[['amount', 'Dollar amount'], ['service', 'A treatment']].map(([k, l]) => (
+            <button key={k} onClick={() => { setVType(k); setId(''); setName(''); setPrice('') }}
+              style={{ ...chip, background: vType === k ? WALNUT : WHITE, color: vType === k ? WHITE : WALNUT, border: `1px solid ${vType === k ? WALNUT : BORDER}` }}>{l}</button>
+          ))}
+        </div>
+        {vType === 'service' && (
+          <select style={{ ...box, marginBottom: 8 }} value={id} onChange={e => pick(e.target.value)}>
+            <option value="">Choose the treatment…</option>
+            {DEFAULT_CATEGORIES.map(c => (
+              <optgroup key={c.id} label={c.name}>
+                {c.services.map(x => <option key={x.id} value={x.id}>{x.name} · ${x.price}</option>)}
+              </optgroup>
+            ))}
+          </select>
+        )}
         <input style={{ ...box, marginBottom: 8 }} value={to} onChange={e => setTo(e.target.value)} placeholder="Who is it for? (optional)" />
         <input style={{ ...box, marginBottom: 8 }} value={from} onChange={e => setFrom(e.target.value)} placeholder="From (leave blank if it's this client)" />
         <input style={{ ...box, marginBottom: 8 }} type="email" value={email} onChange={e => setEmail(e.target.value)} placeholder="Recipient's email (optional)" />
@@ -3585,7 +3605,7 @@ function AddCheckoutItem({ open, setOpen, onAdd }) {
         <button style={{ ...S.primaryBtn, padding: '8px 16px', fontSize: 13 }} onClick={add}>Add to bill</button>
         <button style={{ ...S.ghostBtn, padding: '8px 12px', fontSize: 13 }} onClick={() => setOpen(null)}>Cancel</button>
       </div>
-      {open === 'voucher' && <div style={{ fontSize: 12, color: SAGE, marginTop: 6 }}>A gift card code is made when checkout completes, valid for 3 years.</div>}
+      {open === 'voucher' && <div style={{ fontSize: 12, color: SAGE, marginTop: 6 }}>{vType === 'service' ? 'The voucher is for this treatment, worth its price today. ' : ''}A gift card code is made when checkout completes, valid for 3 years.</div>}
       {err && <div style={{ color: '#c0392b', fontSize: 13, marginTop: 6 }}>{err}</div>}
     </div>
   )
@@ -3728,7 +3748,7 @@ function CheckoutModal({ appts, onBack, onDone }) {
         const expires = new Date(); expires.setFullYear(expires.getFullYear() + 3)
         const { error: gErr } = await supabase.from('gift_cards').insert({
           code, amount: r2(v.price), remaining: r2(v.price), recipient_name: v.to || 'Gift voucher', recipient_email: v.email || null,
-          purchaser_name: v.from || guests[0].name, notes: `Sold at checkout${guests[0].name ? ' to ' + guests[0].name : ''}`,
+          purchaser_name: v.from || guests[0].name, notes: `${v.service ? `Service gift card: ${v.service}. ` : ''}Sold at checkout${guests[0].name ? ' to ' + guests[0].name : ''}`,
           expires_at: expires.toISOString().slice(0, 10), is_active: true,
         })
         if (gErr) throw gErr
@@ -3743,7 +3763,7 @@ function CheckoutModal({ appts, onBack, onDone }) {
           if (pErr && /location_id/.test(pErr.message)) ({ error: pErr } = await supabase.from('payments').insert(rows.map(({ location_id, ...r }) => r)))
           if (pErr) throw pErr
         }
-        sold.push({ code, amount: v.price, to: v.to, expires: expires.toLocaleDateString('en-AU', { day: 'numeric', month: 'long', year: 'numeric' }) })
+        sold.push({ code, amount: v.price, to: v.to, service: v.service, expires: expires.toLocaleDateString('en-AU', { day: 'numeric', month: 'long', year: 'numeric' }) })
       }
       if (sold.length) setSoldCards(sold)
       else onDone()
@@ -3760,6 +3780,7 @@ function CheckoutModal({ appts, onBack, onDone }) {
         {soldCards.map(c => (
           <div key={c.code} style={{ background: CREAM, borderRadius: 10, padding: '14px 12px', marginBottom: 10 }}>
             <div style={{ fontFamily: 'monospace', fontSize: 22, fontWeight: 700, color: WALNUT, letterSpacing: 1 }}>{c.code}</div>
+            {c.service && <div style={{ fontSize: 15, color: WALNUT, marginTop: 4 }}>{c.service}</div>}
             <div style={{ fontSize: 13, color: SAGE, marginTop: 4 }}>{cmoney(c.amount)}{c.to ? ` · for ${c.to}` : ''} · valid until {c.expires}</div>
           </div>
         ))}
@@ -3800,7 +3821,7 @@ function CheckoutModal({ appts, onBack, onDone }) {
           ))}
           {vouchers.map(e => (
             <div key={e.key} style={{ display: 'flex', justifyContent: 'space-between', padding: '7px 0', fontSize: 14, color: WALNUT }}>
-              <span>🎁 Gift voucher{e.to ? ` for ${e.to}` : ''} <button onClick={() => setExtras(x => x.filter(y => y.key !== e.key))} style={{ border: 'none', background: 'none', color: '#c0392b', cursor: 'pointer', fontSize: 12 }}>remove</button></span>
+              <span>🎁 Gift voucher{e.service ? ` — ${e.service}` : ''}{e.to ? ` for ${e.to}` : ''} <button onClick={() => setExtras(x => x.filter(y => y.key !== e.key))} style={{ border: 'none', background: 'none', color: '#c0392b', cursor: 'pointer', fontSize: 12 }}>remove</button></span>
               <span>{cmoney(e.price)}</span>
             </div>
           ))}
