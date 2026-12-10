@@ -32,7 +32,7 @@ function when(startISO) {
   })
 }
 
-export async function sendConfirmation({ ref, b, q, amountPaid, staffName }) {
+export async function sendConfirmation({ ref, b, q, amountPaid, staffName, consultLinks = [] }) {
   const key = process.env.RESEND_API_KEY
   const from = process.env.EMAIL_FROM
   if (!key || !from || !b.customer.email) return { sent: false, reason: 'not configured' }
@@ -63,6 +63,12 @@ export async function sendConfirmation({ ref, b, q, amountPaid, staffName }) {
         <tr><td style="padding:6px 0;color:#8A7060">Paid</td><td>${money(paid)}</td></tr>
         ${balance > 0 ? `<tr><td style="padding:6px 0;color:#8A7060">To pay on the day</td><td>${money(balance)}</td></tr>` : ''}
       </table>
+      ${consultLinks.length ? `
+      <div style="background:#F5EFE6;border-radius:10px;padding:20px;margin:24px 0;text-align:center">
+        <p style="margin:0 0 6px;font-size:16px">Before your visit</p>
+        <p style="margin:0 0 14px;font-size:14px;color:#6B5444">Please take a few minutes to complete your consultation form, so we can tailor your ritual to you${b.isCouples ? ' (one form for each guest)' : ''}.</p>
+        ${consultLinks.map(l => `<a href="${esc(l.url)}" style="display:inline-block;margin:4px;background:#3C2A1E;color:#FBF8F3;text-decoration:none;padding:12px 22px;border-radius:8px;font-size:15px">${esc(l.label)}</a>`).join('')}
+      </div>` : ''}
       ${loc.note ? `<p style="font-size:14px;color:#6B5444">${esc(loc.note)}</p>` : ''}
       <p style="font-size:14px;color:#6B5444">No-shows will be charged in full. If you need to reschedule, please contact us as soon as possible.</p>
       <p style="font-size:14px;color:#6B5444">Questions? Call us on 03 9279 2895 or reply to hello@viharaheadspa.com.au.</p>
@@ -77,6 +83,7 @@ export async function sendConfirmation({ ref, b, q, amountPaid, staffName }) {
     staffName ? `With: ${staffName}` : '',
     `Treatment: ${q.services.map(s => s.name).concat(q.addons.map(a => 'Add-on: ' + a.name)).join(', ')}`,
     `Total: ${money(q.total)} · Paid: ${money(paid)}${balance > 0 ? ` · To pay on the day: ${money(balance)}` : ''}`,
+    ...consultLinks.map(l => `${l.label}: ${l.url}`),
     loc.note,
     'No-shows are charged in full. If you need to reschedule, please contact us as soon as possible.',
     'Questions? 03 9279 2895 · hello@viharaheadspa.com.au',

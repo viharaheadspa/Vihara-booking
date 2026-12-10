@@ -2,6 +2,7 @@ import { useState, useEffect, useMemo, useRef } from 'react'
 import { createClient } from '@supabase/supabase-js'
 import { DEFAULT_ADDONS, DEFAULT_CATEGORIES, DEFAULT_STAFF, DEFAULT_SETTINGS, ROSTER, hoursFor, offeredAt, isRostered, worksAt, isClosed, applyCatalogue } from './catalogue.js'
 import { melOffset } from './time.js'
+import { CONSULT_FORMS } from './consultForms.js'
 import { isEmail, isPhone } from './validate.js'
 
 // ── Supabase ──────────────────────────────────────────────────────────────────
@@ -115,6 +116,7 @@ function generateSlots(settings, totalDuration, existingBookings = []) {
 // ── Main Component ────────────────────────────────────────────────────────────
 export default function SpaBookingSystem() {
   const isAdmin = window.location.pathname.startsWith('/admin')
+  const consultToken = window.location.pathname.startsWith('/consult/') ? window.location.pathname.replace('/consult/', '').replace(/\/$/, '').trim().toLowerCase() : null
   const payRef  = window.location.pathname.startsWith('/pay/') ? window.location.pathname.replace('/pay/', '').trim().toUpperCase() : null
 
   // Persisted data
@@ -388,6 +390,7 @@ export default function SpaBookingSystem() {
     setBookingRef(null)
   }
 
+  if (consultToken) return <ConsultPage token={consultToken} />
   if (payRef) {
     return <PaymentPage payRef={payRef} />
   }
@@ -1783,6 +1786,105 @@ function GroupBookingFlow({ soloCategories, staff, settings, onBack, onDone }) {
 }
 
 // ── Payment Page (/pay/VHXXXXXX) ──────────────────────────────────────────────
+// ── Consultation form page (client opens it from the link in their email) ──────
+function ConsultPage({ token }) {
+  const [info, setInfo] = useState(null)
+  const [answers, setAnswers] = useState({})
+  const [error, setError] = useState('')
+  const [sending, setSending] = useState(false)
+  const [done, setDone] = useState(false)
+
+  useEffect(() => {
+    fetch(`/api/consult?t=${encodeURIComponent(token)}`).then(r => r.json().then(j => ({ ok: r.ok, j })))
+      .then(({ ok, j }) => {
+        if (!ok) { setError(j.error || 'This form link is not valid.'); return }
+        setInfo(j); setDone(j.done)
+        setAnswers({ name: j.fullName || '' })
+      }).catch(() => setError('Could not load the form. Please check your connection and try again.'))
+  }, [token])
+
+  const set = (id, v) => setAnswers(a => ({ ...a, [id]: v }))
+  const submit = async () => {
+    setError('')
+    const missing = info.form.fields.filter(f => f.required && (f.type === 'consent' ? answers[f.id] !== true : !String(answers[f.id] || '').trim()))
+    if (missing.length) { setError(`Please complete: ${missing.map(f => f.label).join('; ')}`); return }
+    setSending(true)
+    try {
+      const r = await fetch('/api/consult', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ t: token, answers }) })
+      const j = await r.json()
+      if (!r.ok) throw new Error(j.error || 'Something went wrong.')
+      setDone(true); window.scrollTo(0, 0)
+    } catch (e) { setError(e.message) }
+    finally { setSending(false) }
+  }
+
+  const wrap = (children) => (
+    <div style={{ minHeight: '100vh', background: '#F5EFE6', padding: '32px 16px', fontFamily: "'Cormorant Garamond', Georgia, serif", color: WALNUT }}>
+      <div style={{ maxWidth: 560, margin: '0 auto', background: '#FBF8F3', border: `1px solid ${BORDER}`, borderRadius: 12, padding: '28px 22px' }}>
+        <div style={{ textAlign: 'center', letterSpacing: 3, fontSize: 13, color: SAGE }}>VIHARA HEAD SPA</div>
+        {children}
+      </div>
+    </div>
+  )
+  const body = { fontFamily: 'system-ui, -apple-system, sans-serif', fontSize: 15, color: WALNUT }
+
+  if (error && !info) return wrap(<p style={{ ...body, textAlign: 'center', marginTop: 24 }}>{error}</p>)
+  if (!info) return wrap(<p style={{ ...body, textAlign: 'center', marginTop: 24, color: SAGE }}>Loading your form…</p>)
+  const when = new Date(info.start)
+  const whenLabel = `${when.toLocaleDateString('en-AU', { weekday: 'long', day: 'numeric', month: 'long' })} at ${fmtTime(when.getHours(), when.getMinutes())}`
+  const locName = LOCATIONS.find(l => l.id === info.locationId)?.name
+  if (done) return wrap(<>
+    <h1 style={{ fontWeight: 400, textAlign: 'center', fontSize: 28, margin: '16px 0 8px' }}>Thank you{info.firstName ? `, ${info.firstName}` : ''}</h1>
+    <p style={{ ...body, textAlign: 'center', lineHeight: 1.6 }}>{info.form.thanks}</p>
+    <p style={{ ...body, textAlign: 'center', color: SAGE, fontSize: 14 }}>{info.treatment} · {whenLabel}{locName ? ` · Vihara ${locName}` : ''}</p>
+  </>)
+
+  const box = { width: '100%', boxSizing: 'border-box', padding: '11px 12px', borderRadius: 8, border: `1px solid ${BORDER}`, background: WHITE, fontSize: 15, fontFamily: 'system-ui, -apple-system, sans-serif', color: WALNUT }
+  const opt = (on) => ({ display: 'flex', alignItems: 'flex-start', gap: 10, padding: '10px 12px', borderRadius: 8, border: `1.5px solid ${on ? WALNUT : BORDER}`, background: on ? CREAM : WHITE, cursor: 'pointer', ...body, fontSize: 14, lineHeight: 1.4 })
+  return wrap(<>
+    <h1 style={{ fontWeight: 400, textAlign: 'center', fontSize: 28, margin: '16px 0 6px' }}>{info.form.title}</h1>
+    <p style={{ ...body, textAlign: 'center', color: SAGE, fontSize: 14, margin: '0 0 22px' }}>{info.treatment} · {whenLabel}{locName ? ` · Vihara ${locName}` : ''}</p>
+    <p style={{ ...body, lineHeight: 1.6, marginBottom: 20 }}>{info.firstName ? `Hi ${info.firstName}, w` : 'W'}e'd love to know a little about you before your visit, so we can tailor your ritual to you. Everything you share stays private with our therapists.</p>
+    {info.form.fields.map(f => {
+      if (f.showIf && answers[f.showIf[0]] !== f.showIf[1]) return null
+      if (f.type === 'note') return <p key={f.id} style={{ ...body, fontSize: 13, color: SAGE, margin: '-10px 0 18px', fontStyle: 'italic' }}>{f.label}</p>
+      return (
+        <div key={f.id} style={{ marginBottom: 20 }}>
+          {f.type !== 'consent' && <label style={{ ...body, display: 'block', fontWeight: 600, marginBottom: 8, lineHeight: 1.4 }}>{f.label}{f.required ? ' *' : ''}</label>}
+          {f.type === 'text' && <input style={box} value={answers[f.id] || ''} onChange={e => set(f.id, e.target.value)} />}
+          {f.type === 'textarea' && <textarea style={{ ...box, minHeight: 80, resize: 'vertical' }} value={answers[f.id] || ''} onChange={e => set(f.id, e.target.value)} />}
+          {f.type === 'single' && (
+            <div style={{ display: 'grid', gap: 6 }}>
+              {f.options.map(o => (
+                <label key={o} style={opt(answers[f.id] === o)}>
+                  <input type="radio" name={f.id} checked={answers[f.id] === o} onChange={() => set(f.id, o)} style={{ marginTop: 2 }} />{o}
+                </label>
+              ))}
+            </div>
+          )}
+          {f.type === 'multi' && (
+            <div style={{ display: 'grid', gap: 6 }}>
+              {f.options.map(o => { const on = (answers[f.id] || []).includes(o); return (
+                <label key={o} style={opt(on)}>
+                  <input type="checkbox" checked={on} onChange={e => set(f.id, e.target.checked ? [...(answers[f.id] || []), o] : (answers[f.id] || []).filter(x => x !== o))} style={{ marginTop: 2 }} />{o}
+                </label>
+              ) })}
+            </div>
+          )}
+          {f.type === 'consent' && (
+            <label style={opt(answers[f.id] === true)}>
+              <input type="checkbox" checked={answers[f.id] === true} onChange={e => set(f.id, e.target.checked)} style={{ marginTop: 2 }} />
+              <span>{f.label} *</span>
+            </label>
+          )}
+        </div>
+      )
+    })}
+    {error && <div style={{ ...body, color: '#c0392b', fontSize: 14, padding: '10px 12px', background: '#fdf0ee', borderRadius: 8, marginBottom: 12 }}>{error}</div>}
+    <button onClick={submit} disabled={sending} style={{ width: '100%', padding: '14px 0', borderRadius: 8, border: 'none', background: WALNUT, color: '#FBF8F3', fontSize: 17, cursor: 'pointer', fontFamily: 'inherit', opacity: sending ? 0.7 : 1 }}>{sending ? 'Sending…' : 'Send my form'}</button>
+  </>)
+}
+
 function PaymentPage({ payRef }) {
   const [appt, setAppt] = useState(null)
   const [loading, setLoading] = useState(true)
@@ -2344,10 +2446,21 @@ function AdminCalendar({ staff: allStaff, categories, allAddons }) {
     setLoading(true)
     const dayStart = new Date(`${dateStr}T00:00:00${melOffset(dateStr)}`).toISOString()
     const dayEnd   = new Date(`${dateStr}T23:59:59${melOffset(dateStr)}`).toISOString()
-    supabase.from('appointments')
-      .select('id, staff_id, location_id, start_time, end_time, duration_mins, total_price, deposit_paid, status, notes, staff_notes, booked_online, client_id, clients(first_name, last_name, email, phone), appointment_services(service_name, duration_mins, price, sort_order)')
-      .gte('start_time', dayStart).lte('start_time', dayEnd)
-      .then(({ data }) => { setAppts(data || []); setLoading(false) })
+    const cols = 'id, staff_id, location_id, start_time, end_time, duration_mins, total_price, deposit_paid, status, notes, staff_notes, booked_online, client_id, clients(first_name, last_name, email, phone), appointment_services(service_name, duration_mins, price, sort_order)'
+    ;(async () => {
+      let { data, error } = await supabase.from('appointments').select(cols + ', consult_token').gte('start_time', dayStart).lte('start_time', dayEnd)
+      if (error) ({ data } = await supabase.from('appointments').select(cols).gte('start_time', dayStart).lte('start_time', dayEnd))
+      const list = data || []
+      // Which bookings have their consultation form done
+      const ids = list.map(a => a.id)
+      let doneIds = new Set()
+      if (ids.length) {
+        const { data: resp } = await supabase.from('consult_responses').select('appointment_id').in('appointment_id', ids)
+        doneIds = new Set((resp || []).map(r => r.appointment_id))
+      }
+      setAppts(list.map(a => ({ ...a, consult_done: doneIds.has(a.id) })))
+      setLoading(false)
+    })()
   }
 
   useEffect(() => { fetchAppts() }, [dateStr])
@@ -2551,8 +2664,8 @@ function AdminCalendar({ staff: allStaff, categories, allAddons }) {
                     <div style={{ fontSize: 12, fontWeight: 700, color: WALNUT, lineHeight: 1.2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                       {isDone && <span style={{ color: '#6B8F71', marginRight: 4 }} title="Completed">✓</span>}
                       {client ? `${client.first_name} ${client.last_name || ''}` : /Couples partner/.test(`${a.notes || ''} ${a.staff_notes || ''}`) ? 'Guest 2 — add details' : 'Guest'}
-                      <span style={{ fontWeight: 400, color: SAGE, marginLeft: 6 }} title={[a.booked_online ? 'Booked online' : '', Number(a.deposit_paid) > 0 ? 'Deposit paid' : '', (a.staff_notes || '').includes('CHECK:') ? 'Needs checking' : ''].filter(Boolean).join(' · ')}>
-                        {a.booked_online ? '☁' : ''}{Number(a.deposit_paid) > 0 ? ' $' : ''}{(a.staff_notes || '').includes('CHECK:') ? ' ⚠' : ''}
+                      <span style={{ fontWeight: 400, color: SAGE, marginLeft: 6 }} title={[a.booked_online ? 'Booked online' : '', Number(a.deposit_paid) > 0 ? 'Deposit paid' : '', a.consult_done ? 'Consultation form done' : '', (a.staff_notes || '').includes('CHECK:') ? 'Needs checking' : ''].filter(Boolean).join(' · ')}>
+                        {a.booked_online ? '☁' : ''}{Number(a.deposit_paid) > 0 ? ' $' : ''}{a.consult_done ? ' 📋' : ''}{(a.staff_notes || '').includes('CHECK:') ? ' ⚠' : ''}
                       </span>
                     </div>
                     {height > (compact ? 30 : 38) && <div style={{ fontSize: 11, color: '#555', marginTop: compact ? 0 : 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{svc?.service_name}</div>}
@@ -2988,6 +3101,93 @@ function AddAppointmentModal({ date, hour, minute, preStaffId, staff, allService
   )
 }
 
+// ── Consultation answers in admin ─────────────────────────────────────────────
+const CONSULT_ALERT_IDS = ['allergies', 'sensitive', 'sensitive_detail', 'oils', 'injuries', 'pregnant', 'weeks_postpartum', 'chemo', 'mental_health', 'scalp']
+function ConsultAnswers({ resp }) {
+  const form = CONSULT_FORMS[resp.form_key]
+  if (!form) return null
+  const show = (v) => Array.isArray(v) ? v.join(', ') : v === true ? 'Yes' : v
+  const answered = form.fields.filter(f => f.type !== 'note' && f.id !== 'name' && show(resp.answers?.[f.id]))
+  const alerts = answered.filter(f => CONSULT_ALERT_IDS.includes(f.id) && !/^(no|none)$/i.test(String(show(resp.answers[f.id]))))
+  return (
+    <div style={{ fontSize: 13, color: WALNUT, lineHeight: 1.5 }}>
+      {alerts.length > 0 && (
+        <div style={{ background: '#fff6e0', borderRadius: 8, padding: '8px 10px', marginBottom: 8 }}>
+          {alerts.map(f => <div key={f.id}><b>⚠ {f.label.replace(/\?.*$/, '?').slice(0, 70)}</b> {show(resp.answers[f.id])}</div>)}
+        </div>
+      )}
+      {answered.filter(f => !alerts.includes(f)).map(f => (
+        <div key={f.id} style={{ padding: '4px 0', borderBottom: `1px dashed ${BORDER}` }}>
+          <span style={{ color: SAGE }}>{f.label.replace(/\?.*$/, '?').replace(/\(.*\)/, '').slice(0, 90)} </span>{show(resp.answers[f.id])}
+        </div>
+      ))}
+      <div style={{ color: SAGE, fontSize: 12, marginTop: 6 }}>{form.title} · sent {new Date(resp.submitted_at).toLocaleDateString('en-AU', { day: 'numeric', month: 'short', year: 'numeric' })}</div>
+    </div>
+  )
+}
+
+function ConsultSection({ appt, clientName, clientEmail }) {
+  const [resp, setResp] = useState(undefined)
+  const [open, setOpen] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const [token, setToken] = useState(appt.consult_token || null)
+  useEffect(() => {
+    if (!supabase) return
+    supabase.from('consult_responses').select('*').eq('appointment_id', appt.id).maybeSingle()
+      .then(({ data, error }) => setResp(error ? null : data || null))
+    if (!appt.consult_token) supabase.from('appointments').select('consult_token').eq('id', appt.id).maybeSingle()
+      .then(({ data }) => { if (data?.consult_token) setToken(data.consult_token) })
+  }, [appt.id])
+  if (resp === undefined) return null
+  const link = token ? `${window.location.origin}/consult/${token}` : null
+  const first = (clientName || '').split(' ')[0]
+  const mailto = link && clientEmail ? `mailto:${clientEmail}?subject=${encodeURIComponent('Your Vihara consultation form')}&body=${encodeURIComponent(`Hi ${first},\n\nBefore your visit, please take a few minutes to complete your consultation form so we can tailor your ritual to you:\n\n${link}\n\nWith warmth,\nThe Vihara team`)}` : null
+  return (
+    <div style={{ display: 'flex', gap: 10, padding: '6px 0', fontSize: 14, color: WALNUT, alignItems: 'flex-start' }}>
+      <span style={{ width: 18, color: SAGE, textAlign: 'center' }}>📋</span>
+      <div style={{ flex: 1 }}>
+        {resp ? (<>
+          <div><b style={{ color: '#2e7d4f' }}>Consultation form done</b> <button onClick={() => setOpen(o => !o)} style={{ ...S.adminSmBtn, padding: '2px 10px', fontSize: 12, marginLeft: 6 }}>{open ? 'Hide' : 'View answers'}</button></div>
+          {open && <div style={{ marginTop: 8 }}><ConsultAnswers resp={resp} /></div>}
+        </>) : (<>
+          <div style={{ color: SAGE }}>Consultation form not done yet</div>
+          {link ? (
+            <div style={{ display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
+              {mailto && <a href={mailto} style={{ ...S.adminSmBtn, padding: '4px 10px', fontSize: 12, textDecoration: 'none' }}>✉ Email the form</a>}
+              <button style={{ ...S.adminSmBtn, padding: '4px 10px', fontSize: 12 }} onClick={() => { navigator.clipboard?.writeText(link); setCopied(true); setTimeout(() => setCopied(false), 2000) }}>{copied ? '✓ Copied' : 'Copy link (for SMS)'}</button>
+            </div>
+          ) : <div style={{ fontSize: 12, color: SAGE }}>Run the consultation-forms database update to enable links.</div>}
+        </>)}
+      </div>
+    </div>
+  )
+}
+
+function ClientConsults({ clientId }) {
+  const [list, setList] = useState([])
+  const [open, setOpen] = useState(null)
+  useEffect(() => {
+    if (!supabase || !clientId) return
+    supabase.from('consult_responses').select('*').eq('client_id', clientId).order('submitted_at', { ascending: false })
+      .then(({ data }) => setList(data || []))
+  }, [clientId])
+  if (!list.length) return null
+  return (
+    <div style={S.adminCard}>
+      <h3 style={S.adminCardTitle}>Consultation forms</h3>
+      {list.map(r => (
+        <div key={r.id} style={{ borderBottom: `1px solid ${BORDER}`, padding: '8px 0' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 14, color: WALNUT }}>
+            <span>{CONSULT_FORMS[r.form_key]?.title || r.form_key} · {new Date(r.submitted_at).toLocaleDateString('en-AU', { day: 'numeric', month: 'short', year: 'numeric' })}</span>
+            <button style={S.adminSmBtn} onClick={() => setOpen(open === r.id ? null : r.id)}>{open === r.id ? 'Hide' : 'View'}</button>
+          </div>
+          {open === r.id && <div style={{ marginTop: 8 }}><ConsultAnswers resp={r} /></div>}
+        </div>
+      ))}
+    </div>
+  )
+}
+
 // ── Appointment Detail Modal ──────────────────────────────────────────────────
 function ApptDetailModal({ appt, group, staff, allServices, onClose, onStatusChange, onBookNext, onReschedule }) {
   const [isNew, setIsNew] = useState(false)
@@ -3261,6 +3461,7 @@ function ApptDetailModal({ appt, group, staff, allServices, onClose, onStatusCha
           </>)}
           {apptData.notes && line('📝', <span><span style={{ color: SAGE }}>Client note: </span>{apptData.notes}</span>)}
           {apptData.staff_notes && line((apptData.staff_notes || '').includes('CHECK:') ? '⚠' : 'ℹ', <span style={{ fontSize: 13 }}>{apptData.staff_notes}</span>)}
+          {!isBusy(apptData) && <ConsultSection appt={apptData} clientName={clientName} clientEmail={client?.email} />}
         </div>
 
         <div style={{ margin: '0 22px', ...S.adminCard }}>
@@ -4293,6 +4494,8 @@ function AdminClientRecord({ clientId, onBack }) {
           </div>
         </div>
       </div>
+
+      <ClientConsults clientId={clientId} />
 
       <div style={{ display: 'flex', gap: 8, margin: '8px 0 12px' }}>
         {[['upcoming', `Upcoming (${upcoming.length})`], ['past', `Past & cancelled (${past.length})`]].map(([k, l]) => (

@@ -253,8 +253,10 @@ export async function saveBooking(b, q, { paymentIntentId = null, amountPaid = 0
     return data.id
   }
 
+  const consultTokens = []
+  const up1 = (x) => String(x || '').trim().replace(/^\p{L}/u, c => c.toUpperCase())
   const createAppointment = async ({ clientId, staffId, price, paid, notes, piId, cardPaid = 0, giftPaid = 0 }) => {
-    const { data: appt, error } = await sb.from('appointments').insert({
+    let { data: appt, error } = await sb.from('appointments').insert({
       location_id: b.locationId,
       client_id: clientId, staff_id: staffId,
       start_time: startISO, end_time: endISO,
@@ -269,6 +271,9 @@ export async function saveBooking(b, q, { paymentIntentId = null, amountPaid = 0
       if (error.code === '23505' && piId) throw Object.assign(new Error('duplicate'), { duplicate: true })
       throw error
     }
+    // The booking's secret consultation form link (once the consult-forms update has been run)
+    const { data: tok } = await sb.from('appointments').select('consult_token').eq('id', appt.id).maybeSingle()
+    if (tok?.consult_token) consultTokens.push(tok.consult_token)
 
     const rows = [
       ...q.services.map((s, i) => ({
@@ -359,7 +364,12 @@ export async function saveBooking(b, q, { paymentIntentId = null, amountPaid = 0
 
   // Confirmation email (does nothing until an email service is connected)
   const staffName = DEFAULT_STAFF.find(s => s.id === b.staff1Id)?.name
-  const email = await sendConfirmation({ ref, b, q, amountPaid, staffName })
+  const site = process.env.SITE_URL || (process.env.VERCEL_ENV === 'production' ? 'https://book.viharaheadspa.com.au' : 'https://vihara-booking-test.vercel.app')
+  const consultLinks = consultTokens.map((t, i) => ({
+    url: `${site}/consult/${t}`,
+    label: consultTokens.length > 1 ? `${up1(i === 0 ? b.customer.firstName : (b.customer2.firstName || 'Your guest'))}'s form` : 'Complete your consultation form',
+  }))
+  const email = await sendConfirmation({ ref, b, q, amountPaid, staffName, consultLinks })
 
   return { ref, alreadySaved: false, status, emailSent: !!email.sent }
 }
