@@ -3614,6 +3614,81 @@ function AddCheckoutItem({ open, setOpen, onAdd, walkIn }) {
   )
 }
 
+// Pick an existing client, or enter a new one (used by New sale)
+function ClientPicker({ value, onChange }) {
+  const [search, setSearch] = useState('')
+  const [results, setResults] = useState([])
+  const isNew = value?.isNew
+  useEffect(() => {
+    if (!supabase || value) return
+    const words = search.trim().replace(/[%,()]/g, ' ').split(/\s+/).filter(Boolean)
+    if (search.trim().length < 2) { setResults([]); return }
+    const t = setTimeout(async () => {
+      let q = supabase.from('clients').select('id, first_name, last_name, email, phone')
+      for (const w of words) {
+        const digits = w.replace(/\D/g, '')
+        const ors = [`first_name.ilike.%${w}%`, `last_name.ilike.%${w}%`, `email.ilike.%${w}%`]
+        if (digits.length >= 4) ors.push(`phone.ilike.%${digits.replace(/^61/, '0').split('').join('%')}%`)
+        q = q.or(ors.join(','))
+      }
+      const { data } = await q.order('first_name').limit(6)
+      setResults(data || [])
+    }, 250)
+    return () => clearTimeout(t)
+  }, [search, value])
+  const startNew = () => {
+    const w = search.trim().split(/\s+/)
+    const v = { isNew: true, first_name: '', last_name: '', phone: '', email: '' }
+    if (/@/.test(search)) v.email = search.trim()
+    else if (/\d/.test(search)) v.phone = search.trim()
+    else if (search.trim()) { v.first_name = w[0]; v.last_name = w.slice(1).join(' ') }
+    onChange(v)
+  }
+  const set = (k) => (e) => onChange({ ...value, [k]: e.target.value })
+  if (value && !isNew) return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 12px', border: `1px solid ${BORDER}`, borderRadius: 10, background: CREAM, marginBottom: 12 }}>
+      <div style={{ flex: 1 }}>
+        <div style={{ fontWeight: 700, color: WALNUT }}>{value.first_name} {value.last_name || ''}</div>
+        <div style={{ fontSize: 12, color: SAGE }}>{[value.phone, value.email].filter(Boolean).join(' · ') || 'No contact details'}</div>
+      </div>
+      <button style={S.adminSmBtn} onClick={() => { onChange(null); setSearch('') }}>Change</button>
+    </div>
+  )
+  if (isNew) return (
+    <div style={{ marginBottom: 12 }}>
+      <div style={S.formRow}>
+        <div style={S.formField}><label style={S.fieldLabel}>First name *</label><input style={S.input} value={value.first_name} onChange={set('first_name')} autoFocus /></div>
+        <div style={S.formField}><label style={S.fieldLabel}>Last name *</label><input style={S.input} value={value.last_name} onChange={set('last_name')} /></div>
+      </div>
+      <div style={S.formRow}>
+        <div style={S.formField}><label style={S.fieldLabel}>Mobile</label><input style={S.input} type="tel" value={value.phone} onChange={set('phone')} placeholder="04XX XXX XXX" /></div>
+        <div style={S.formField}><label style={S.fieldLabel}>Email</label><input style={S.input} type="email" value={value.email} onChange={set('email')} /></div>
+      </div>
+      <div style={{ fontSize: 12, color: SAGE, marginTop: -6 }}>A mobile or email is needed. <button style={{ ...S.adminSmBtn, padding: '2px 8px', fontSize: 12, marginLeft: 6 }} onClick={() => onChange(null)}>← Search instead</button></div>
+    </div>
+  )
+  return (
+    <div style={{ marginBottom: 12 }}>
+      <div style={{ display: 'flex', gap: 8 }}>
+        <input style={{ ...S.input, flex: 1, margin: 0 }} value={search} onChange={e => setSearch(e.target.value)} placeholder="Customer — search by name, mobile or email" autoFocus />
+        <button style={S.adminSmBtn} onClick={startNew}>+ New client</button>
+      </div>
+      {results.length > 0 && (
+        <div style={{ border: `1px solid ${BORDER}`, borderRadius: 10, marginTop: 6, overflow: 'hidden' }}>
+          {results.map(r => (
+            <div key={r.id} onClick={() => { onChange(r); setResults([]) }} style={{ padding: '8px 12px', cursor: 'pointer', borderBottom: `1px solid ${BORDER}`, background: WHITE }}
+              onMouseEnter={e => e.currentTarget.style.background = CREAM} onMouseLeave={e => e.currentTarget.style.background = WHITE}>
+              <div style={{ fontWeight: 600, color: WALNUT, fontSize: 14 }}>{r.first_name} {r.last_name || ''}</div>
+              <div style={{ fontSize: 12, color: SAGE }}>{[r.phone, r.email].filter(Boolean).join(' · ')}</div>
+            </div>
+          ))}
+        </div>
+      )}
+      {search.trim().length >= 2 && results.length === 0 && <div style={{ fontSize: 12, color: SAGE, marginTop: 6 }}>No match — tap + New client.</div>}
+    </div>
+  )
+}
+
 function CheckoutModal({ appts, locationId, onBack, onDone }) {
   // One bill for one booking, or for every guest of a couples booking
   const guestName = (a, i) => { const c = a.clients; return c ? `${c.first_name} ${c.last_name || ''}`.trim() : `Guest ${i + 1}` }
@@ -3635,11 +3710,11 @@ function CheckoutModal({ appts, locationId, onBack, onDone }) {
   const apptTotal = gTotals.reduce((t, x) => t + x, 0)
   // Walk-in sale (no booking): gift vouchers and products only
   const walkIn = guests.length === 0
-  const [buyer, setBuyer] = useState('')
+  const [customer, setCustomer] = useState(null)   // walk-in: existing client, or { isNew, ...details }
   const productTotal = walkIn ? extraSvcTotal : 0
   const total = apptTotal + voucherTotal + productTotal
-  const buyerName = guests[0]?.name || buyer.trim()
-  const saleClientId = guests[0]?.a.client_id || null
+  const buyerName = guests[0]?.name || (customer ? `${customer.first_name || ''} ${customer.last_name || ''}`.trim() : '')
+  let saleClientId = guests[0]?.a.client_id || (customer && !customer.isNew ? customer.id : null)
   const saleLoc = guests[0]?.a.location_id || locationId || LOCATIONS[0].id
   const alreadyPaid = guests.reduce((t, g) => t + g.paid, 0)
   const [discount, setDiscount] = useState('')
@@ -3689,8 +3764,31 @@ function CheckoutModal({ appts, locationId, onBack, onDone }) {
   }
 
   const complete = async (pays = pays_) => {
-    setError(''); setSaving(true)
+    setError('')
+    if (walkIn) {
+      if (!customer) { setError('Please choose the customer, or tap + New client.'); return }
+      if (customer.isNew) {
+        if (!customer.first_name?.trim() || !customer.last_name?.trim()) { setError("Please enter the customer's first and last name."); return }
+        if (!customer.phone?.trim() && !customer.email?.trim()) { setError('Please enter a mobile or email for the customer.'); return }
+        if (customer.email?.trim() && !isEmail(customer.email.trim())) { setError('Please check the email address.'); return }
+      }
+    }
+    setSaving(true)
     try {
+      if (walkIn && customer?.isNew) {
+        let id = null
+        if (customer.email?.trim()) {
+          const { data: ex } = await supabase.from('clients').select('id').ilike('email', customer.email.trim()).limit(1).maybeSingle()
+          if (ex) id = ex.id
+        }
+        if (!id) {
+          const { data: nc, error: cErr } = await supabase.from('clients').insert({ first_name: customer.first_name.trim(), last_name: customer.last_name.trim(), phone: customer.phone?.trim() || null, email: customer.email?.trim() || null }).select('id').single()
+          if (cErr) throw cErr
+          id = nc.id
+        }
+        saleClientId = id
+        setCustomer({ ...customer, isNew: false, id })
+      }
       // Share the discount across guests by price, then work out what each guest still owes
       const shares = guests.map((g, i) => {
         const gt = gTotals[i]
@@ -3718,7 +3816,7 @@ function CheckoutModal({ appts, locationId, onBack, onDone }) {
       if (pShare) {
         const names = extraSvc.map(e => e.name).join(', ')
         const { data: pinv, error: piErr } = await supabase.from('invoices').insert({
-          client_id: null, subtotal: r2(productTotal), total: r2(productTotal), amount_paid: r2(pShare.rows.reduce((t, p) => t + p.amount, 0)),
+          client_id: saleClientId, subtotal: r2(productTotal), total: r2(productTotal), amount_paid: r2(pShare.rows.reduce((t, p) => t + p.amount, 0)),
           status: 'paid', paid_at: new Date().toISOString(), notes: `Product sale: ${names}${buyerName ? ' — ' + buyerName : ''}`,
         }).select('id').single()
         if (piErr) throw piErr
@@ -3830,7 +3928,7 @@ function CheckoutModal({ appts, locationId, onBack, onDone }) {
           <button style={S.modalClose} onClick={onBack}>✕</button>
         </div>
         {walkIn
-          ? <input style={{ ...S.input, marginBottom: 12 }} value={buyer} onChange={e => setBuyer(e.target.value)} placeholder="Customer's name (optional)" />
+          ? <ClientPicker value={customer} onChange={setCustomer} />
           : <div style={{ fontSize: 14, color: SAGE, marginBottom: 14 }}>{guests.map(g => g.name).join(' & ')}</div>}
 
         <div style={{ borderTop: `1px solid ${BORDER}`, borderBottom: `1px solid ${BORDER}`, padding: '6px 0' }}>
