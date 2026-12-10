@@ -3524,6 +3524,73 @@ function ApptDetailModal({ appt, group, staff, allServices, onClose, onStatusCha
 const PAY_METHODS = [['card', 'Card (EFTPOS)'], ['cash', 'Cash'], ['gift_card', 'Gift card'], ['bank_transfer', 'Bank transfer']]
 const cmoney = (n) => `$${Number(n || 0).toFixed(2)}`
 
+function genGiftCode() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+  const seg = () => Array.from({ length: 4 }, () => chars[Math.floor(Math.random() * chars.length)]).join('')
+  return `VIHARA-${seg()}-${seg()}`
+}
+
+// "+ Add item" on the checkout bill: another treatment, an add-on, a product or a gift voucher
+function AddCheckoutItem({ open, setOpen, onAdd }) {
+  const [id, setId] = useState('')
+  const [name, setName] = useState('')
+  const [price, setPrice] = useState('')
+  const [to, setTo] = useState('')
+  const [from, setFrom] = useState('')
+  const [email, setEmail] = useState('')
+  const [err, setErr] = useState('')
+  useEffect(() => { setId(''); setName(''); setPrice(''); setTo(''); setFrom(''); setEmail(''); setErr('') }, [open])
+  const services = DEFAULT_CATEGORIES.filter(c => !c.couples).flatMap(c => c.services)
+  const list = open === 'service' ? services : open === 'addon' ? DEFAULT_ADDONS : []
+  const pick = (v) => { setId(v); const it = list.find(x => x.id === v); if (it) { setName(it.name); setPrice(String(it.price)) } }
+  const chip = { padding: '6px 12px', borderRadius: 8, border: `1px solid ${BORDER}`, background: WHITE, color: WALNUT, cursor: 'pointer', fontSize: 13, fontFamily: 'inherit' }
+  if (!open) return (
+    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', padding: '8px 0 2px' }}>
+      <span style={{ fontSize: 13, color: SAGE, alignSelf: 'center', marginRight: 2 }}>+ Add</span>
+      {[['service', 'Treatment'], ['addon', 'Add-on'], ['product', 'Product'], ['voucher', '🎁 Gift voucher']].map(([k, l]) => <button key={k} style={chip} onClick={() => setOpen(k)}>{l}</button>)}
+    </div>
+  )
+  const add = () => {
+    const amt = Math.round((Number(price) || 0) * 100) / 100
+    if (open === 'voucher') {
+      if (!(amt > 0)) { setErr('Please enter the voucher amount.'); return }
+      if (email.trim() && !isEmail(email.trim())) { setErr('Please check the email address.'); return }
+      onAdd({ kind: 'voucher', name: 'Gift voucher', price: amt, to: to.trim(), from: from.trim(), email: email.trim() })
+      return
+    }
+    if (!name.trim()) { setErr(open === 'product' ? 'Please enter the product name.' : 'Please choose one.'); return }
+    if (!(amt >= 0) || price === '') { setErr('Please enter the price.'); return }
+    const it = list.find(x => x.id === id)
+    onAdd({ kind: open, name: name.trim(), price: amt, duration: it?.duration || 0 })
+  }
+  const box = { ...S.input, margin: 0 }
+  return (
+    <div style={{ background: CREAM, borderRadius: 10, padding: 12, margin: '8px 0' }}>
+      <div style={{ fontSize: 13, fontWeight: 700, color: WALNUT, marginBottom: 8 }}>{{ service: 'Add a treatment', addon: 'Add an add-on', product: 'Add a product', voucher: 'Sell a gift voucher' }[open]}</div>
+      {(open === 'service' || open === 'addon') && (
+        <select style={{ ...box, marginBottom: 8 }} value={id} onChange={e => pick(e.target.value)}>
+          <option value="">Choose…</option>
+          {list.map(x => <option key={x.id} value={x.id}>{x.name} · ${x.price}</option>)}
+        </select>
+      )}
+      {open === 'product' && <input style={{ ...box, marginBottom: 8 }} value={name} onChange={e => setName(e.target.value)} placeholder="Product name, e.g. scalp oil" />}
+      {open === 'voucher' && (<>
+        <input style={{ ...box, marginBottom: 8 }} value={to} onChange={e => setTo(e.target.value)} placeholder="Who is it for? (optional)" />
+        <input style={{ ...box, marginBottom: 8 }} value={from} onChange={e => setFrom(e.target.value)} placeholder="From (leave blank if it's this client)" />
+        <input style={{ ...box, marginBottom: 8 }} type="email" value={email} onChange={e => setEmail(e.target.value)} placeholder="Recipient's email (optional)" />
+      </>)}
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+        <span style={{ fontSize: 13, color: WALNUT }}>$</span>
+        <input style={{ ...box, width: 110, textAlign: 'right' }} inputMode="decimal" value={price} onChange={e => setPrice(e.target.value)} placeholder={open === 'voucher' ? 'Amount' : 'Price'} />
+        <button style={{ ...S.primaryBtn, padding: '8px 16px', fontSize: 13 }} onClick={add}>Add to bill</button>
+        <button style={{ ...S.ghostBtn, padding: '8px 12px', fontSize: 13 }} onClick={() => setOpen(null)}>Cancel</button>
+      </div>
+      {open === 'voucher' && <div style={{ fontSize: 12, color: SAGE, marginTop: 6 }}>A gift card code is made when checkout completes, valid for 3 years.</div>}
+      {err && <div style={{ color: '#c0392b', fontSize: 13, marginTop: 6 }}>{err}</div>}
+    </div>
+  )
+}
+
 function CheckoutModal({ appts, onBack, onDone }) {
   // One bill for one booking, or for every guest of a couples booking
   const guestName = (a, i) => { const c = a.clients; return c ? `${c.first_name} ${c.last_name || ''}`.trim() : `Guest ${i + 1}` }
@@ -3532,7 +3599,18 @@ function CheckoutModal({ appts, onBack, onDone }) {
     items: (a.appointment_services || []).slice().sort((x, y) => (x.sort_order || 0) - (y.sort_order || 0)),
     total: Number(a.total_price || 0), paid: Number(a.deposit_paid || 0),
   }))
-  const total = guests.reduce((t, g) => t + g.total, 0)
+  // Extra items added at checkout: treatments, add-ons and products go on the (first) guest's
+  // booking; gift vouchers are sold separately and become new gift cards
+  const [extras, setExtras] = useState([])        // [{ key, kind, name, price, duration, to, email, from }]
+  const [adding, setAdding] = useState(null)      // which "add item" form is open
+  const [soldCards, setSoldCards] = useState(null)
+  const extraSvc = extras.filter(e => e.kind !== 'voucher')
+  const vouchers = extras.filter(e => e.kind === 'voucher')
+  const extraSvcTotal = extraSvc.reduce((t, e) => t + e.price, 0)
+  const voucherTotal = vouchers.reduce((t, e) => t + e.price, 0)
+  const gTotals = guests.map((g, i) => g.total + (i === 0 ? extraSvcTotal : 0))
+  const apptTotal = gTotals.reduce((t, x) => t + x, 0)
+  const total = apptTotal + voucherTotal
   const alreadyPaid = guests.reduce((t, g) => t + g.paid, 0)
   const [discount, setDiscount] = useState('')
   const [pays, setPays] = useState([])            // [{ method, amount, code, giftId, giftLeft }]
@@ -3544,7 +3622,7 @@ function CheckoutModal({ appts, onBack, onDone }) {
   const [change, setChange] = useState(0)          // cash change to hand back
 
   const r2 = (n) => Math.round(n * 100) / 100
-  const disc = Math.min(Math.max(0, Number(discount) || 0), total)
+  const disc = Math.min(Math.max(0, Number(discount) || 0), apptTotal)
   const pays_ = pays
   const takenNow = pays.reduce((t, p) => t + p.amount, 0)
   const toPay = Math.max(0, r2(total - disc - alreadyPaid - takenNow))
@@ -3584,22 +3662,35 @@ function CheckoutModal({ appts, onBack, onDone }) {
     setError(''); setSaving(true)
     try {
       // Share the discount across guests by price, then work out what each guest still owes
-      const shares = guests.map(g => {
-        const d = total > 0 ? r2(disc * g.total / total) : 0
-        return { ...g, disc: d, newTotal: r2(g.total - d), owed: Math.max(0, r2(g.total - d - g.paid)), got: 0, rows: [] }
+      const shares = guests.map((g, i) => {
+        const gt = gTotals[i]
+        const d = apptTotal > 0 ? r2(disc * gt / apptTotal) : 0
+        return { ...g, total: gt, disc: d, newTotal: r2(gt - d), owed: Math.max(0, r2(gt - d - g.paid)), got: 0, rows: [] }
       })
       const fix = r2(disc - shares.reduce((t, s) => t + s.disc, 0))   // rounding cents go to the first guest
       if (fix && shares.length) { shares[0].disc = r2(shares[0].disc + fix); shares[0].newTotal = r2(shares[0].total - shares[0].disc); shares[0].owed = Math.max(0, r2(shares[0].newTotal - shares[0].paid)) }
-      // Put each payment against the guests who still owe, in order
+      // Gift vouchers bought today are paid after the treatments
+      const vShares = vouchers.map(v => ({ v, owed: r2(v.price), got: 0, rows: [] }))
+      const all = [...shares, ...vShares]
+      // Put each payment against the guests (then vouchers) still owing, in order
       for (const p of pays) {
         let left = p.amount
-        for (const s of shares) {
+        for (const s of all) {
           if (left <= 0) break
           const take = r2(Math.min(left, s.owed - s.got))
           if (take <= 0) continue
           s.rows.push({ ...p, amount: take }); s.got = r2(s.got + take); left = r2(left - take)
         }
         if (left > 0 && shares.length) shares[shares.length - 1].rows.push({ ...p, amount: left })
+      }
+      // Extra treatments, add-ons and products go on the first guest's booking
+      if (extraSvc.length) {
+        const start = (guests[0].items || []).length
+        const { error: xErr } = await supabase.from('appointment_services').insert(extraSvc.map((e, i) => ({
+          appointment_id: guests[0].a.id, service_name: e.kind === 'addon' ? `Add-on: ${e.name}` : e.kind === 'product' ? `Product: ${e.name}` : e.name,
+          duration_mins: e.duration || 0, price: r2(e.price), sort_order: start + i,
+        })))
+        if (xErr) throw xErr
       }
       for (const s of shares) {
         let { data: inv } = await supabase.from('invoices').select('id').eq('appointment_id', s.a.id).order('issued_at', { ascending: true }).limit(1).maybeSingle()
@@ -3630,10 +3721,53 @@ function CheckoutModal({ appts, onBack, onDone }) {
         const remaining = Math.max(0, Number(gc.remaining) - p.amount)
         await supabase.from('gift_cards').update({ remaining, is_active: remaining > 0 }).eq('id', p.giftId)
       }
-      onDone()
+      // Gift vouchers: create each card, with its own invoice and payments (so Reports and End of day match)
+      const sold = []
+      for (const vs of vShares) {
+        const v = vs.v, code = genGiftCode()
+        const expires = new Date(); expires.setFullYear(expires.getFullYear() + 3)
+        const { error: gErr } = await supabase.from('gift_cards').insert({
+          code, amount: r2(v.price), remaining: r2(v.price), recipient_name: v.to || 'Gift voucher', recipient_email: v.email || null,
+          purchaser_name: v.from || guests[0].name, notes: `Sold at checkout${guests[0].name ? ' to ' + guests[0].name : ''}`,
+          expires_at: expires.toISOString().slice(0, 10), is_active: true,
+        })
+        if (gErr) throw gErr
+        const { data: vinv, error: viErr } = await supabase.from('invoices').insert({
+          client_id: guests[0].a.client_id, subtotal: r2(v.price), total: r2(v.price), amount_paid: r2(vs.rows.reduce((t, p) => t + p.amount, 0)),
+          status: 'paid', paid_at: new Date().toISOString(), notes: `Gift card sale ${code}${v.from || guests[0].name ? ' — ' + (v.from || guests[0].name) : ''}`,
+        }).select('id').single()
+        if (viErr) throw viErr
+        if (vs.rows.length) {
+          const rows = vs.rows.map(p => ({ invoice_id: vinv.id, amount: p.amount, method: p.method, reference: `Gift card sale ${code}`, location_id: guests[0].a.location_id }))
+          let { error: pErr } = await supabase.from('payments').insert(rows)
+          if (pErr && /location_id/.test(pErr.message)) ({ error: pErr } = await supabase.from('payments').insert(rows.map(({ location_id, ...r }) => r)))
+          if (pErr) throw pErr
+        }
+        sold.push({ code, amount: v.price, to: v.to, expires: expires.toLocaleDateString('en-AU', { day: 'numeric', month: 'long', year: 'numeric' }) })
+      }
+      if (sold.length) setSoldCards(sold)
+      else onDone()
     } catch (e) { setError(`Something went wrong: ${e?.message || 'unknown error'}`) }
     finally { setSaving(false) }
   }
+
+  if (soldCards) return (
+    <div style={S.modalOverlay}>
+      <div style={{ ...S.modal, maxWidth: 440, textAlign: 'center' }}>
+        <div style={{ fontSize: 34 }}>🎁</div>
+        <h3 style={{ margin: '6px 0 4px', fontSize: 22, fontWeight: 700, color: WALNUT, fontFamily: "'Cormorant Garamond', Georgia, serif" }}>Checkout complete</h3>
+        <div style={{ fontSize: 14, color: SAGE, marginBottom: 16 }}>Write {soldCards.length > 1 ? 'these codes' : 'this code'} on the gift voucher:</div>
+        {soldCards.map(c => (
+          <div key={c.code} style={{ background: CREAM, borderRadius: 10, padding: '14px 12px', marginBottom: 10 }}>
+            <div style={{ fontFamily: 'monospace', fontSize: 22, fontWeight: 700, color: WALNUT, letterSpacing: 1 }}>{c.code}</div>
+            <div style={{ fontSize: 13, color: SAGE, marginTop: 4 }}>{cmoney(c.amount)}{c.to ? ` · for ${c.to}` : ''} · valid until {c.expires}</div>
+          </div>
+        ))}
+        <div style={{ fontSize: 12, color: SAGE, marginBottom: 14 }}>You'll also find {soldCards.length > 1 ? 'them' : 'it'} under Gift cards.</div>
+        <button style={{ ...S.primaryBtn, width: '100%' }} onClick={onDone}>Done</button>
+      </div>
+    </div>
+  )
 
   const row = (label, value, opts = {}) => (
     <div style={{ display: 'flex', justifyContent: 'space-between', padding: '7px 0', fontSize: opts.big ? 16 : 14, fontWeight: opts.big ? 700 : 400, color: opts.color || WALNUT }}>
@@ -3656,8 +3790,21 @@ function CheckoutModal({ appts, onBack, onDone }) {
               {guests.length > 1 && <div style={{ fontSize: 12, color: SAGE, textTransform: 'uppercase', letterSpacing: 0.8, paddingTop: 4 }}>{g.name}</div>}
               {g.items.map((x, k) => <div key={k}>{row(x.service_name, cmoney(x.price))}</div>)}
               {g.items.length === 0 && row('Appointment', cmoney(g.total))}
+              {gi === 0 && extraSvc.map(e => (
+                <div key={e.key} style={{ display: 'flex', justifyContent: 'space-between', padding: '7px 0', fontSize: 14, color: WALNUT }}>
+                  <span>{e.kind === 'addon' ? 'Add-on: ' : e.kind === 'product' ? 'Product: ' : ''}{e.name} <button onClick={() => setExtras(x => x.filter(y => y.key !== e.key))} style={{ border: 'none', background: 'none', color: '#c0392b', cursor: 'pointer', fontSize: 12 }}>remove</button></span>
+                  <span>{cmoney(e.price)}</span>
+                </div>
+              ))}
             </div>
           ))}
+          {vouchers.map(e => (
+            <div key={e.key} style={{ display: 'flex', justifyContent: 'space-between', padding: '7px 0', fontSize: 14, color: WALNUT }}>
+              <span>🎁 Gift voucher{e.to ? ` for ${e.to}` : ''} <button onClick={() => setExtras(x => x.filter(y => y.key !== e.key))} style={{ border: 'none', background: 'none', color: '#c0392b', cursor: 'pointer', fontSize: 12 }}>remove</button></span>
+              <span>{cmoney(e.price)}</span>
+            </div>
+          ))}
+          <AddCheckoutItem open={adding} setOpen={setAdding} onAdd={(e) => { setExtras(x => [...x, { ...e, key: Date.now() + Math.random() }]); setAdding(null) }} />
         </div>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 0', fontSize: 14, color: WALNUT }}>
           <span>Discount ($)</span>
@@ -3852,7 +3999,8 @@ function AdminReports({ staff }) {
     svcMap[k] = svcMap[k] || [0, 0]; svcMap[k][0]++; svcMap[k][1] += Number(x.price || 0)
   }))
   const svcEntries = Object.entries(svcMap).sort((a, b) => b[1][1] - a[1][1])
-  const svcRows = svcEntries.filter(([k]) => !k.startsWith('Add-on: ')).map(([k, [n, v]]) => [k, n, rMoney(v)])
+  const svcRows = svcEntries.filter(([k]) => !k.startsWith('Add-on: ') && !k.startsWith('Product: ')).map(([k, [n, v]]) => [k, n, rMoney(v)])
+  const productRows = svcEntries.filter(([k]) => k.startsWith('Product: ')).map(([k, [n, v]]) => [k.replace('Product: ', ''), n, rMoney(v)])
   const addonRows = svcEntries.filter(([k]) => k.startsWith('Add-on: ')).map(([k, [n, v]]) => [k.replace('Add-on: ', ''), n, rMoney(v)])
 
   const dayMap = {}
@@ -3955,6 +4103,7 @@ function AdminReports({ staff }) {
       {data && tab === 'services' && (<>
         <ReportTable title="Treatments" header={['Treatment', 'Booked', 'Value']} rows={svcRows} csvName={fname('treatments')} />
         <ReportTable title="Add-ons" header={['Add-on', 'Booked', 'Value']} rows={addonRows} csvName={fname('addons')} />
+        <ReportTable title="Products" header={['Product', 'Sold', 'Value']} rows={productRows} csvName={fname('products')} />
       </>)}
       {data && tab === 'days' && <ReportTable title="By day" header={['Day', 'Appointments', 'Value booked', 'Payments taken']} rows={dayRows} csvName={fname('by-day')} />}
       {data && tab === 'appointments' && <ReportTable title="Appointments" header={['When', 'Therapist', 'Treatment', 'Status', 'Booked', 'Total', 'Paid']} rows={apptRows} csvName={fname('appointments')} note="Client names aren't included, so this list is safe to share." />}
