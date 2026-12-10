@@ -2147,18 +2147,13 @@ function AdminGiftCards() {
 
   useEffect(() => { loadCards() }, [])
 
-  function generateCode() {
-    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
-    const seg = () => Array.from({length:4}, () => chars[Math.floor(Math.random()*chars.length)]).join('')
-    return `VIHARA-${seg()}-${seg()}`
-  }
 
   async function createCard() {
     if (!form.amount || !form.recipient_name) return
     setSaving(true)
     const sb = await getSupabase()
     if (!sb) { setSaving(false); return }
-    const code = generateCode()
+    const code = await genGiftCode()
     const amt = parseFloat(form.amount)
     setSaleErr('')
     // Record the sale as a payment so it shows in Reports and End of day
@@ -3524,10 +3519,15 @@ function ApptDetailModal({ appt, group, staff, allServices, onClose, onStatusCha
 const PAY_METHODS = [['card', 'Card (EFTPOS)'], ['cash', 'Cash'], ['gift_card', 'Gift card'], ['bank_transfer', 'Bank transfer']]
 const cmoney = (n) => `$${Number(n || 0).toFixed(2)}`
 
-function genGiftCode() {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
-  const seg = () => Array.from({ length: 4 }, () => chars[Math.floor(Math.random() * chars.length)]).join('')
-  return `VIHARA-${seg()}-${seg()}`
+// 6-digit gift card codes, checked against every existing card so none repeat
+async function genGiftCode() {
+  for (let i = 0; i < 20; i++) {
+    const n = new Uint32Array(1); crypto.getRandomValues(n)
+    const code = String(100000 + (n[0] % 900000))
+    const { data } = await supabase.from('gift_cards').select('id').eq('code', code).maybeSingle()
+    if (!data) return code
+  }
+  throw new Error('Could not make a new gift card code. Please try again.')
 }
 
 // "+ Add item" on the checkout bill: another treatment, an add-on, a product or a gift voucher
@@ -3724,7 +3724,7 @@ function CheckoutModal({ appts, onBack, onDone }) {
       // Gift vouchers: create each card, with its own invoice and payments (so Reports and End of day match)
       const sold = []
       for (const vs of vShares) {
-        const v = vs.v, code = genGiftCode()
+        const v = vs.v, code = await genGiftCode()
         const expires = new Date(); expires.setFullYear(expires.getFullYear() + 3)
         const { error: gErr } = await supabase.from('gift_cards').insert({
           code, amount: r2(v.price), remaining: r2(v.price), recipient_name: v.to || 'Gift voucher', recipient_email: v.email || null,

@@ -1,5 +1,5 @@
 import Stripe from 'stripe'
-import { normalise, quote, checkTimeAndStaff, isSlotFree, toMetadata, sendError, BookingError } from './_lib/booking.js'
+import { normalise, quote, checkTimeAndStaff, isSlotFree, toMetadata, sendError, BookingError, clientIp, giftCardBlocked, recordWrongGiftCard } from './_lib/booking.js'
 
 // Sets up a card payment for a booking.
 // The amount is worked out HERE from the catalogue, never taken from the browser.
@@ -11,7 +11,11 @@ export default async function handler(req, res) {
     const stripe = new Stripe(process.env.STRIPE_SECRET_KEY)
 
     const b = normalise(req.body?.booking)
-    const q = await quote(b)
+    const ip = clientIp(req)
+    if (b.giftCardCode && await giftCardBlocked(ip)) throw new BookingError('Too many incorrect gift card codes. Please try again in an hour, or contact us.', 429)
+    let q
+    try { q = await quote(b) }
+    catch (e) { if (b.giftCardCode && /code not found/i.test(e?.message || '')) await recordWrongGiftCard(ip); throw e }
     const { startISO, endISO } = checkTimeAndStaff(b, q)
     b.startISO = startISO
 

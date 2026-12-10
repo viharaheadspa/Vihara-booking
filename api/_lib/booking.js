@@ -69,6 +69,23 @@ export async function loadCatalogue() {
   } catch (e) { console.error('Could not load the edited menu, using the built-in one:', e?.message || e) }
 }
 
+// Wrong gift card codes: after 8 wrong tries in an hour from the same place, stop checking
+const MAX_WRONG_CODES = 8
+export function clientIp(req) {
+  return String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown').split(',')[0].trim()
+}
+export async function giftCardBlocked(ip) {
+  try {
+    const since = new Date(Date.now() - 60 * 60 * 1000).toISOString()
+    const { count, error } = await db().from('gift_card_attempts').select('id', { count: 'exact', head: true }).eq('ip', ip).gte('at', since)
+    if (error) return false
+    return (count || 0) >= MAX_WRONG_CODES
+  } catch { return false }
+}
+export async function recordWrongGiftCard(ip) {
+  try { await db().from('gift_card_attempts').insert({ ip }) } catch {}
+}
+
 export async function quote(b, { checkGiftCard = true, allowHidden = false } = {}) {
   await loadCatalogue()
   if (!LOCATION_IDS.includes(b.locationId)) throw new BookingError('Unknown location.')
