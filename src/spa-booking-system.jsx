@@ -2403,6 +2403,7 @@ function AdminCalendar({ staff: allStaff, categories, allAddons }) {
   const [slotMenu, setSlotMenu] = useState(null)     // { date, hour, minute, staffId, x, y }
   const [busyModal, setBusyModal] = useState(null)   // { date, hour, minute, staffId } or { appt }
   const [pickerOpen, setPickerOpen] = useState(false)
+  const [saleOpen, setSaleOpen] = useState(false)     // walk-in sale: gift voucher or product, no booking
   const [calLoc, setCalLocState] = useState(() => { try { return localStorage.getItem('vihara-cal-loc') || LOCATIONS[0].id } catch { return LOCATIONS[0].id } })
   const setCalLoc = (id) => { setCalLocState(id); try { localStorage.setItem('vihara-cal-loc', id) } catch {} }
   // Reschedule: the appointment sits in the holding area until it's dropped on a new time
@@ -2505,6 +2506,7 @@ function AdminCalendar({ staff: allStaff, categories, allAddons }) {
                 background: zoom === z ? WALNUT : WHITE, color: zoom === z ? WHITE : WALNUT }}>{label}</button>
           ))}
         </div>
+        <button style={{ ...S.ghostBtn, padding: '8px 16px', fontSize: 13 }} onClick={() => setSaleOpen(true)}>+ New sale</button>
         <button style={{ ...S.primaryBtn, padding: '8px 18px', fontSize: 13 }}
           onClick={() => setModal({ date: viewDate, hour: 10, minute: 0, staffId: staff[0]?.id })}>
           + New appointment
@@ -2709,6 +2711,7 @@ function AdminCalendar({ staff: allStaff, categories, allAddons }) {
           onSaved={() => { setModal(null); fetchAppts() }}
         />
       )}
+      {saleOpen && <CheckoutModal appts={[]} locationId={calLoc} onBack={() => setSaleOpen(false)} onDone={() => setSaleOpen(false)} />}
       {selectedAppt && (
         <ApptDetailModal appt={selectedAppt} group={couplesGroup(selectedAppt, appts)} staff={staff} allServices={allServices}
           onClose={() => setSelectedAppt(null)}
@@ -3531,7 +3534,7 @@ async function genGiftCode() {
 }
 
 // "+ Add item" on the checkout bill: another treatment, an add-on, a product or a gift voucher
-function AddCheckoutItem({ open, setOpen, onAdd }) {
+function AddCheckoutItem({ open, setOpen, onAdd, walkIn }) {
   const [id, setId] = useState('')
   const [name, setName] = useState('')
   const [price, setPrice] = useState('')
@@ -3549,7 +3552,7 @@ function AddCheckoutItem({ open, setOpen, onAdd }) {
   if (!open) return (
     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', padding: '8px 0 2px' }}>
       <span style={{ fontSize: 13, color: SAGE, alignSelf: 'center', marginRight: 2 }}>+ Add</span>
-      {[['service', 'Treatment'], ['addon', 'Add-on'], ['product', 'Product'], ['voucher', '🎁 Gift voucher']].map(([k, l]) => <button key={k} style={chip} onClick={() => setOpen(k)}>{l}</button>)}
+      {(walkIn ? [['voucher', '🎁 Gift voucher'], ['product', 'Product']] : [['service', 'Treatment'], ['addon', 'Add-on'], ['product', 'Product'], ['voucher', '🎁 Gift voucher']]).map(([k, l]) => <button key={k} style={chip} onClick={() => setOpen(k)}>{l}</button>)}
     </div>
   )
   const add = () => {
@@ -3611,7 +3614,7 @@ function AddCheckoutItem({ open, setOpen, onAdd }) {
   )
 }
 
-function CheckoutModal({ appts, onBack, onDone }) {
+function CheckoutModal({ appts, locationId, onBack, onDone }) {
   // One bill for one booking, or for every guest of a couples booking
   const guestName = (a, i) => { const c = a.clients; return c ? `${c.first_name} ${c.last_name || ''}`.trim() : `Guest ${i + 1}` }
   const guests = appts.map((a, i) => ({
@@ -3630,7 +3633,14 @@ function CheckoutModal({ appts, onBack, onDone }) {
   const voucherTotal = vouchers.reduce((t, e) => t + e.price, 0)
   const gTotals = guests.map((g, i) => g.total + (i === 0 ? extraSvcTotal : 0))
   const apptTotal = gTotals.reduce((t, x) => t + x, 0)
-  const total = apptTotal + voucherTotal
+  // Walk-in sale (no booking): gift vouchers and products only
+  const walkIn = guests.length === 0
+  const [buyer, setBuyer] = useState('')
+  const productTotal = walkIn ? extraSvcTotal : 0
+  const total = apptTotal + voucherTotal + productTotal
+  const buyerName = guests[0]?.name || buyer.trim()
+  const saleClientId = guests[0]?.a.client_id || null
+  const saleLoc = guests[0]?.a.location_id || locationId || LOCATIONS[0].id
   const alreadyPaid = guests.reduce((t, g) => t + g.paid, 0)
   const [discount, setDiscount] = useState('')
   const [pays, setPays] = useState([])            // [{ method, amount, code, giftId, giftLeft }]
@@ -3691,7 +3701,8 @@ function CheckoutModal({ appts, onBack, onDone }) {
       if (fix && shares.length) { shares[0].disc = r2(shares[0].disc + fix); shares[0].newTotal = r2(shares[0].total - shares[0].disc); shares[0].owed = Math.max(0, r2(shares[0].newTotal - shares[0].paid)) }
       // Gift vouchers bought today are paid after the treatments
       const vShares = vouchers.map(v => ({ v, owed: r2(v.price), got: 0, rows: [] }))
-      const all = [...shares, ...vShares]
+      const pShare = walkIn && extraSvc.length ? { owed: r2(productTotal), got: 0, rows: [] } : null
+      const all = [...shares, ...(pShare ? [pShare] : []), ...vShares]
       // Put each payment against the guests (then vouchers) still owing, in order
       for (const p of pays) {
         let left = p.amount
@@ -3701,10 +3712,25 @@ function CheckoutModal({ appts, onBack, onDone }) {
           if (take <= 0) continue
           s.rows.push({ ...p, amount: take }); s.got = r2(s.got + take); left = r2(left - take)
         }
-        if (left > 0 && shares.length) shares[shares.length - 1].rows.push({ ...p, amount: left })
+        if (left > 0 && all.length) all[all.length - 1].rows.push({ ...p, amount: left })
+      }
+      // Walk-in product sale: its own invoice and payments
+      if (pShare) {
+        const names = extraSvc.map(e => e.name).join(', ')
+        const { data: pinv, error: piErr } = await supabase.from('invoices').insert({
+          client_id: null, subtotal: r2(productTotal), total: r2(productTotal), amount_paid: r2(pShare.rows.reduce((t, p) => t + p.amount, 0)),
+          status: 'paid', paid_at: new Date().toISOString(), notes: `Product sale: ${names}${buyerName ? ' — ' + buyerName : ''}`,
+        }).select('id').single()
+        if (piErr) throw piErr
+        if (pShare.rows.length) {
+          const rows = pShare.rows.map(p => ({ invoice_id: pinv.id, amount: p.amount, method: p.method, reference: `Product sale: ${names}`.slice(0, 200), location_id: saleLoc }))
+          let { error: pErr } = await supabase.from('payments').insert(rows)
+          if (pErr && /location_id/.test(pErr.message)) ({ error: pErr } = await supabase.from('payments').insert(rows.map(({ location_id, ...r }) => r)))
+          if (pErr) throw pErr
+        }
       }
       // Extra treatments, add-ons and products go on the first guest's booking
-      if (extraSvc.length) {
+      if (extraSvc.length && !walkIn) {
         const start = (guests[0].items || []).length
         const { error: xErr } = await supabase.from('appointment_services').insert(extraSvc.map((e, i) => ({
           appointment_id: guests[0].a.id, service_name: e.kind === 'addon' ? `Add-on: ${e.name}` : e.kind === 'product' ? `Product: ${e.name}` : e.name,
@@ -3748,17 +3774,17 @@ function CheckoutModal({ appts, onBack, onDone }) {
         const expires = new Date(); expires.setFullYear(expires.getFullYear() + 3)
         const { error: gErr } = await supabase.from('gift_cards').insert({
           code, amount: r2(v.price), remaining: r2(v.price), recipient_name: v.to || 'Gift voucher', recipient_email: v.email || null,
-          purchaser_name: v.from || guests[0].name, notes: `${v.service ? `Service gift card: ${v.service}. ` : ''}Sold at checkout${guests[0].name ? ' to ' + guests[0].name : ''}`,
+          purchaser_name: v.from || buyerName || null, notes: `${v.service ? `Service gift card: ${v.service}. ` : ''}Sold ${walkIn ? 'over the counter' : 'at checkout'}${buyerName ? ' to ' + buyerName : ''}`,
           expires_at: expires.toISOString().slice(0, 10), is_active: true,
         })
         if (gErr) throw gErr
         const { data: vinv, error: viErr } = await supabase.from('invoices').insert({
-          client_id: guests[0].a.client_id, subtotal: r2(v.price), total: r2(v.price), amount_paid: r2(vs.rows.reduce((t, p) => t + p.amount, 0)),
-          status: 'paid', paid_at: new Date().toISOString(), notes: `Gift card sale ${code}${v.from || guests[0].name ? ' — ' + (v.from || guests[0].name) : ''}`,
+          client_id: saleClientId, subtotal: r2(v.price), total: r2(v.price), amount_paid: r2(vs.rows.reduce((t, p) => t + p.amount, 0)),
+          status: 'paid', paid_at: new Date().toISOString(), notes: `Gift card sale ${code}${v.from || buyerName ? ' — ' + (v.from || buyerName) : ''}`,
         }).select('id').single()
         if (viErr) throw viErr
         if (vs.rows.length) {
-          const rows = vs.rows.map(p => ({ invoice_id: vinv.id, amount: p.amount, method: p.method, reference: `Gift card sale ${code}`, location_id: guests[0].a.location_id }))
+          const rows = vs.rows.map(p => ({ invoice_id: vinv.id, amount: p.amount, method: p.method, reference: `Gift card sale ${code}`, location_id: saleLoc }))
           let { error: pErr } = await supabase.from('payments').insert(rows)
           if (pErr && /location_id/.test(pErr.message)) ({ error: pErr } = await supabase.from('payments').insert(rows.map(({ location_id, ...r }) => r)))
           if (pErr) throw pErr
@@ -3800,10 +3826,12 @@ function CheckoutModal({ appts, onBack, onDone }) {
     <div style={S.modalOverlay}>
       <div style={{ ...S.modal, maxWidth: 460, maxHeight: '92vh', overflowY: 'auto' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-          <h3 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: WALNUT, fontFamily: "'Cormorant Garamond', Georgia, serif" }}>{guests.length > 1 ? 'Checkout — couples' : 'Checkout'}</h3>
+          <h3 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: WALNUT, fontFamily: "'Cormorant Garamond', Georgia, serif" }}>{walkIn ? 'New sale' : guests.length > 1 ? 'Checkout — couples' : 'Checkout'}</h3>
           <button style={S.modalClose} onClick={onBack}>✕</button>
         </div>
-        <div style={{ fontSize: 14, color: SAGE, marginBottom: 14 }}>{guests.map(g => g.name).join(' & ')}</div>
+        {walkIn
+          ? <input style={{ ...S.input, marginBottom: 12 }} value={buyer} onChange={e => setBuyer(e.target.value)} placeholder="Customer's name (optional)" />
+          : <div style={{ fontSize: 14, color: SAGE, marginBottom: 14 }}>{guests.map(g => g.name).join(' & ')}</div>}
 
         <div style={{ borderTop: `1px solid ${BORDER}`, borderBottom: `1px solid ${BORDER}`, padding: '6px 0' }}>
           {guests.map((g, gi) => (
@@ -3811,7 +3839,7 @@ function CheckoutModal({ appts, onBack, onDone }) {
               {guests.length > 1 && <div style={{ fontSize: 12, color: SAGE, textTransform: 'uppercase', letterSpacing: 0.8, paddingTop: 4 }}>{g.name}</div>}
               {g.items.map((x, k) => <div key={k}>{row(x.service_name, cmoney(x.price))}</div>)}
               {g.items.length === 0 && row('Appointment', cmoney(g.total))}
-              {gi === 0 && extraSvc.map(e => (
+              {gi === 0 && !walkIn && extraSvc.map(e => (
                 <div key={e.key} style={{ display: 'flex', justifyContent: 'space-between', padding: '7px 0', fontSize: 14, color: WALNUT }}>
                   <span>{e.kind === 'addon' ? 'Add-on: ' : e.kind === 'product' ? 'Product: ' : ''}{e.name} <button onClick={() => setExtras(x => x.filter(y => y.key !== e.key))} style={{ border: 'none', background: 'none', color: '#c0392b', cursor: 'pointer', fontSize: 12 }}>remove</button></span>
                   <span>{cmoney(e.price)}</span>
@@ -3825,7 +3853,14 @@ function CheckoutModal({ appts, onBack, onDone }) {
               <span>{cmoney(e.price)}</span>
             </div>
           ))}
-          <AddCheckoutItem open={adding} setOpen={setAdding} onAdd={(e) => { setExtras(x => [...x, { ...e, key: Date.now() + Math.random() }]); setAdding(null) }} />
+          {walkIn && extraSvc.map(e => (
+            <div key={e.key} style={{ display: 'flex', justifyContent: 'space-between', padding: '7px 0', fontSize: 14, color: WALNUT }}>
+              <span>Product: {e.name} <button onClick={() => setExtras(x => x.filter(y => y.key !== e.key))} style={{ border: 'none', background: 'none', color: '#c0392b', cursor: 'pointer', fontSize: 12 }}>remove</button></span>
+              <span>{cmoney(e.price)}</span>
+            </div>
+          ))}
+          {walkIn && extras.length === 0 && !adding && <div style={{ fontSize: 13, color: SAGE, padding: '6px 0' }}>Add a gift voucher or product to start.</div>}
+          <AddCheckoutItem walkIn={walkIn} open={adding} setOpen={setAdding} onAdd={(e) => { setExtras(x => [...x, { ...e, key: Date.now() + Math.random() }]); setAdding(null) }} />
         </div>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 0', fontSize: 14, color: WALNUT }}>
           <span>Discount ($)</span>
@@ -3871,8 +3906,8 @@ function CheckoutModal({ appts, onBack, onDone }) {
         {error && <div style={{ color: '#c0392b', fontSize: 13, marginTop: 10, padding: '8px 12px', background: '#fdf0ee', borderRadius: 8 }}>{error}</div>}
         <div style={{ display: 'flex', gap: 10, marginTop: 18 }}>
           <button style={{ ...S.ghostBtn, flex: 1 }} onClick={onBack} disabled={saving}>Back</button>
-          <button style={{ ...S.primaryBtn, flex: 2, opacity: saving || toPay > 0 ? 0.5 : 1 }} onClick={() => complete()} disabled={saving || toPay > 0}>
-            {saving ? 'Saving…' : toPay > 0 ? `${cmoney(toPay)} still to pay` : change > 0 ? 'Change given — complete checkout' : guests.length > 1 ? 'Complete checkout for both' : 'Complete checkout'}
+          <button style={{ ...S.primaryBtn, flex: 2, opacity: saving || toPay > 0 || (walkIn && !extras.length) ? 0.5 : 1 }} onClick={() => complete()} disabled={saving || toPay > 0 || (walkIn && !extras.length)}>
+            {saving ? 'Saving…' : toPay > 0 ? `${cmoney(toPay)} still to pay` : change > 0 ? 'Change given — complete checkout' : walkIn ? 'Complete sale' : guests.length > 1 ? 'Complete checkout for both' : 'Complete checkout'}
           </button>
         </div>
       </div>
