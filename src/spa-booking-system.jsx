@@ -2702,58 +2702,108 @@ function BusyTimeModal({ appt, date, hour, minute, staffId, staff, locationId, o
 
 // ── Add Appointment Modal ─────────────────────────────────────────────────────
 function AddAppointmentModal({ date, hour, minute, preStaffId, staff, allServices, allAddons, prefill, locationId, onClose, onSaved }) {
-  const [firstName, setFirstName] = useState(prefill?.first_name || '')
-  const [lastName,  setLastName]  = useState(prefill?.last_name || '')
-  const [email,     setEmail]     = useState(prefill?.email || '')
-  const [mobile,    setMobile]    = useState(prefill?.phone || '')
-  // Line items: array of { key, type:'service'|'addon', id:'' }
-  const [lineItems, setLineItems] = useState([{ key: 1, type: 'service', id: '' }])
+  const loc = locationId || LOCATIONS[0].id
+  const dateStr = date.toLocaleDateString('en-CA')
+  // Client: pick an existing client, or type a new one
+  const [client, setClient] = useState(prefill?.id ? { id: prefill.id, first_name: prefill.first_name, last_name: prefill.last_name, email: prefill.email, phone: prefill.phone } : null)
+  const [isNew, setIsNew] = useState(!prefill?.id && !!prefill)
+  const [search, setSearch] = useState('')
+  const [results, setResults] = useState([])
+  const [firstName, setFirstName] = useState(prefill && !prefill.id ? prefill.first_name || '' : '')
+  const [lastName,  setLastName]  = useState(prefill && !prefill.id ? prefill.last_name || '' : '')
+  const [email,     setEmail]     = useState(prefill && !prefill.id ? prefill.email || '' : '')
+  const [mobile,    setMobile]    = useState(prefill && !prefill.id ? prefill.phone || '' : '')
+  const [history,   setHistory]   = useState(null)   // { visits, notes }
+  // Treatments: one row each, in order; price can be changed per row
+  const [lines, setLines] = useState([{ key: 1, type: 'service', id: '', price: '' }])
   const [staffId,   setStaffId]   = useState(preStaffId || staff[0]?.id || '')
   const [startH,    setStartH]    = useState(hour)
   const [startM,    setStartM]    = useState(minute)
   const [status,    setStatus]    = useState('confirmed')
   const [notes,     setNotes]     = useState('')
+  const [depOpen,   setDepOpen]   = useState(false)
+  const [depAmount, setDepAmount] = useState('')
+  const [depMethod, setDepMethod] = useState('card')
   const [loading,   setLoading]   = useState(false)
   const [error,     setError]     = useState('')
-  const [saved,     setSaved]     = useState(null)
-  const [copied,    setCopied]    = useState(false)
+  const [warning,   setWarning]   = useState('')     // clash / roster warning; second Save confirms
   const keyRef = useRef(2)
 
-  const resolveItem = (li) => {
-    if (li.type === 'service') return allServices.find(s => s.id === li.id)
-    return allAddons?.find(a => a.id === li.id)
-  }
+  // Search clients as you type
+  useEffect(() => {
+    if (!supabase || client || isNew) return
+    const words = search.trim().replace(/[%,()]/g, ' ').split(/\s+/).filter(Boolean)
+    if (!words.length || search.trim().length < 2) { setResults([]); return }
+    const t = setTimeout(async () => {
+      let q = supabase.from('clients').select('id, first_name, last_name, email, phone')
+      for (const w of words) {
+        const digits = w.replace(/\D/g, '')
+        const ors = [`first_name.ilike.%${w}%`, `last_name.ilike.%${w}%`, `email.ilike.%${w}%`]
+        if (digits.length >= 4) ors.push(`phone.ilike.%${digits.replace(/^61/, '0').split('').join('%')}%`)
+        q = q.or(ors.join(','))
+      }
+      const { data } = await q.order('first_name').limit(8)
+      setResults(data || [])
+    }, 250)
+    return () => clearTimeout(t)
+  }, [search, client, isNew])
 
-  const totalPrice    = lineItems.reduce((s, li) => s + (resolveItem(li)?.price    || 0), 0)
-  const totalDuration = lineItems.reduce((s, li) => s + (resolveItem(li)?.duration || 0), 0)
+  // Picked client's history
+  useEffect(() => {
+    if (!supabase || !client?.id) { setHistory(null); return }
+    Promise.all([
+      supabase.from('appointments').select('id', { count: 'exact', head: true }).eq('client_id', client.id).neq('status', 'cancelled'),
+      supabase.from('clients').select('notes').eq('id', client.id).maybeSingle(),
+    ]).then(([{ count }, { data }]) => setHistory({ visits: count || 0, notes: data?.notes || '' }))
+  }, [client?.id])
 
-  const addLine = (type) => { setLineItems(p => [...p, { key: keyRef.current++, type, id: '' }]) }
-  const removeLine = (key) => setLineItems(p => p.filter(li => li.key !== key))
-  const setLineId = (key, id) => setLineItems(p => p.map(li => li.key === key ? { ...li, id } : li))
+  const services = allServices.filter(s => offeredAt(s, loc))
+  const item = (li) => li.type === 'service' ? allServices.find(s => s.id === li.id) : allAddons?.find(a => a.id === li.id)
+  const priceOf = (li) => li.price !== '' && li.price != null ? Number(li.price) || 0 : (item(li)?.price || 0)
+  const chosen = lines.filter(li => li.id)
+  const totalPrice = Math.round(chosen.reduce((t, li) => t + priceOf(li), 0) * 100) / 100
+  const totalDuration = chosen.reduce((t, li) => t + (item(li)?.duration || 0), 0)
+  const firstSvc = item(chosen.find(li => li.type === 'service') || {})
+  const addonChoices = (allAddons || []).filter(a => !firstSvc || !(firstSvc.addons || []).length || firstSvc.addons.includes(a.id))
+  const setLine = (key, patch) => setLines(p => p.map(li => li.key === key ? { ...li, ...patch } : li))
+  const addLine = (type) => setLines(p => [...p, { key: keyRef.current++, type, id: '', price: '' }])
+  const removeLine = (key) => setLines(p => p.filter(li => li.key !== key))
+  const deposit = depOpen ? Math.min(Math.max(0, Number(depAmount) || 0), totalPrice) : 0
 
   const timeOptions = []
-  for (let h = 8; h <= 20; h++) {
-    for (const m of [0, 15, 30, 45]) {
-      timeOptions.push({ h, m, label: `${h > 12 ? h-12 : h === 0 ? 12 : h}:${String(m).padStart(2,'0')}${h >= 12 ? 'pm' : 'am'}` })
-    }
-  }
+  for (let h = 8; h <= 20; h++) for (const m of [0, 15, 30, 45]) timeOptions.push({ h, m, label: fmtTime(h, m) })
+  // Each row's time, one after the other
+  let cursor = startH * 60 + startM
+  const rowTimes = Object.fromEntries(lines.map(li => { const s = cursor; cursor += li.id ? (item(li)?.duration || 0) : 0; return [li.key, [s, cursor]] }))
+  const hm = (mins) => fmtTime(Math.floor(mins / 60), mins % 60)
 
   const save = async () => {
     setError('')
-    if (!firstName.trim()) { setError('Please enter the client\'s first name.'); return }
-    const hasService = lineItems.some(li => li.type === 'service' && li.id)
-    if (!hasService) { setError('Please select at least one service.'); return }
+    if (!client && !firstName.trim()) { setError(isNew ? "Please enter the client's first name." : 'Please choose a client, or tap "New client".'); return }
+    if (!chosen.some(li => li.type === 'service')) { setError('Please choose at least one treatment.'); return }
+    if (email.trim() && !isEmail(email.trim())) { setError('Please check the email address.'); return }
+    if (depOpen && !(deposit > 0)) { setError('Please enter the deposit amount, or remove the deposit.'); return }
+    const startISO = new Date(`${dateStr}T${String(startH).padStart(2, '0')}:${String(startM).padStart(2, '0')}:00${melOffset(dateStr)}`).toISOString()
+    const endISO = new Date(new Date(startISO).getTime() + totalDuration * 60000).toISOString()
+    if (!supabase) return
     setLoading(true)
     try {
-      const dateStr = date.toLocaleDateString('en-CA')
-      const endMin = startH * 60 + startM + totalDuration
-      const startISO = new Date(`${dateStr}T${String(startH).padStart(2,'0')}:${String(startM).padStart(2,'0')}:00${melOffset(dateStr)}`).toISOString()
-      const endISO   = new Date(`${dateStr}T${String(Math.floor(endMin/60)).padStart(2,'0')}:${String(endMin%60).padStart(2,'0')}:00${melOffset(dateStr)}`).toISOString()
+      // Warn once about clashes or the therapist not being rostered here
+      if (!warning) {
+        const { data: overlaps } = await supabase.from('appointments').select('id, start_time, end_time, status, client_id, staff_notes')
+          .eq('staff_id', staffId).lt('start_time', endISO).gt('end_time', startISO)
+        const clash = (overlaps || []).filter(a => !['cancelled', 'no_show'].includes(a.status))
+        const who = staff.find(s => s.id === staffId)?.name || 'This therapist'
+        const msgs = []
+        if (clash.length) msgs.push(`${who} already has ${clash.some(isBusy) ? 'busy time or ' : ''}a booking at this time.`)
+        if (!isRostered(staffId, loc, dateStr)) msgs.push(`${who} isn't rostered at ${LOCATIONS.find(l => l.id === loc)?.name} on this day.`)
+        if (msgs.length) { setWarning(msgs.join(' ') + ' Tap Save again to book anyway.'); setLoading(false); return }
+      }
 
-      let clientId = null
-      if (supabase) {
+      let clientId = client?.id || null
+      if (!clientId) {
         if (email.trim()) {
-          const { data: ex } = await supabase.from('clients').select('id').eq('email', email.trim()).maybeSingle()
+          const { data: ex } = await supabase.from('clients').select('id').ilike('email', email.trim()).limit(1).maybeSingle()
           if (ex) clientId = ex.id
         }
         if (!clientId) {
@@ -2761,173 +2811,177 @@ function AddAppointmentModal({ date, hour, minute, preStaffId, staff, allService
           if (cErr) throw cErr
           clientId = nc.id
         }
-
-        const { data: appt, error: aErr } = await supabase.from('appointments').insert({
-          location_id: locationId || LOCATIONS[0].id,
-          client_id: clientId, staff_id: staffId || null,
-          start_time: startISO, end_time: endISO,
-          duration_mins: totalDuration, total_price: totalPrice,
-          deposit_paid: 0, status, notes: notes.trim() || 'Booked via admin', booked_online: false,
-        }).select('id').single()
-        if (aErr) throw aErr
-
-        const svcRows = lineItems.filter(li => li.id).map((li, idx) => {
-          const item = resolveItem(li)
-          return { appointment_id: appt.id, service_name: item.name, duration_mins: item.duration || 0, price: item.price, sort_order: idx }
-        })
-        if (svcRows.length) await supabase.from('appointment_services').insert(svcRows)
-        await supabase.from('invoices').insert({ appointment_id: appt.id, client_id: clientId, subtotal: totalPrice, total: totalPrice, amount_paid: 0, status: 'unpaid' })
-
-        const primarySvc = resolveItem(lineItems.find(li => li.type === 'service' && li.id))
-        const ref = `VH${appt.id.slice(-6).toUpperCase()}`
-        setSaved({
-          apptId: appt.id, ref,
-          price: totalPrice,
-          serviceName: lineItems.filter(li => li.id).map(li => resolveItem(li)?.name).join(', '),
-          dateLabel: date.toLocaleDateString('en-AU', { weekday: 'long', day: 'numeric', month: 'long' }),
-          timeLabel: fmtTime(startH, startM),
-          clientName: `${firstName.trim()} ${lastName.trim()}`.trim(),
-          clientEmail: email.trim(), clientMobile: mobile.trim(),
-          payUrl: `https://vihara-booking.vercel.app/pay/${ref}`,
-        })
-        onSaved()
-      } else {
-        setSaved({ apptId: 'test', ref: 'VHTEST1', price: totalPrice, serviceName: 'Test service', dateLabel: date.toLocaleDateString('en-AU'), timeLabel: fmtTime(startH, startM), clientName: firstName, clientEmail: email, clientMobile: mobile, payUrl: `https://vihara-booking.vercel.app/pay/VHTEST1` })
       }
-    } catch(e) { setError(`Something went wrong: ${e?.message || 'Unknown error'}`) }
+
+      const { data: appt, error: aErr } = await supabase.from('appointments').insert({
+        location_id: loc, client_id: clientId, staff_id: staffId || null,
+        start_time: startISO, end_time: endISO, duration_mins: totalDuration, total_price: totalPrice,
+        deposit_paid: deposit, status, notes: notes.trim() || null, booked_online: false,
+      }).select('id').single()
+      if (aErr) throw aErr
+
+      const rows = chosen.map((li, idx) => {
+        const it = item(li)
+        return { appointment_id: appt.id, service_name: (li.type === 'addon' ? 'Add-on: ' : '') + it.name, duration_mins: it.duration || 0, price: priceOf(li), sort_order: idx }
+      })
+      const { error: sErr } = await supabase.from('appointment_services').insert(rows)
+      if (sErr) throw sErr
+      const { data: inv, error: iErr } = await supabase.from('invoices').insert({
+        appointment_id: appt.id, client_id: clientId, subtotal: totalPrice, total: totalPrice, amount_paid: deposit,
+        status: deposit >= totalPrice && totalPrice > 0 ? 'paid' : 'unpaid',
+      }).select('id').single()
+      if (iErr) throw iErr
+      if (deposit > 0) {
+        const row = { invoice_id: inv.id, amount: deposit, method: depMethod, reference: 'Deposit', location_id: loc }
+        let { error: pErr } = await supabase.from('payments').insert(row)
+        if (pErr && /location_id/.test(pErr.message)) { delete row.location_id; ({ error: pErr } = await supabase.from('payments').insert(row)) }
+        if (pErr) throw pErr
+      }
+      onSaved(); onClose()
+    } catch (e) { setError(`Something went wrong: ${e?.message || 'Unknown error'}`) }
     finally { setLoading(false) }
   }
 
-  const buildMailto = () => {
-    if (!saved) return '#'
-    const subject = encodeURIComponent(`Payment request — ${saved.serviceName} at Vihara Head Spa & Blow Dry Lounge`)
-    const body = encodeURIComponent(
-      `Hi ${saved.clientName.split(' ')[0]},\n\nThank you for booking with us — we look forward to seeing you!\n\nYour appointment details:\n` +
-      `Service: ${saved.serviceName}\nDate: ${saved.dateLabel}\nTime: ${saved.timeLabel}\nTotal: $${saved.price}\n\n` +
-      `To complete your booking, please pay securely online:\n${saved.payUrl}\n\n` +
-      `Booking reference: ${saved.ref}\n\n` +
-      `If you have any questions, don't hesitate to get in touch.\n\nWarm regards,\nVihara Head Spa & Blow Dry Lounge\n1 Chandler Street, Parkdale VIC 3195`
-    )
-    return `mailto:${saved.clientEmail}?subject=${subject}&body=${body}`
-  }
-  const buildSMS = () => !saved ? '' : `Hi ${saved.clientName.split(' ')[0]}, your booking at Vihara Head Spa is confirmed for ${saved.dateLabel} at ${saved.timeLabel} (${saved.serviceName}). Pay securely here: ${saved.payUrl} — ref ${saved.ref}. See you soon!`
-
-  if (saved) {
-    const sms = buildSMS()
-    return (
-      <div style={S.modalOverlay}>
-        <div style={S.modal}>
-          <div style={{ textAlign: 'center', marginBottom: 24 }}>
-            <div style={{ fontSize: 36, marginBottom: 8 }}>✓</div>
-            <h3 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: WALNUT, fontFamily: "'Cormorant Garamond', Georgia, serif" }}>Appointment saved!</h3>
-            <div style={{ fontSize: 13, color: SAGE, marginTop: 6 }}>Ref: <strong>{saved.ref}</strong> · {saved.clientName}</div>
-            <div style={{ fontSize: 13, color: SAGE }}>{saved.serviceName} · ${saved.price}</div>
-          </div>
-          <div style={{ background: CREAM, borderRadius: 10, padding: '16px 20px', marginBottom: 20 }}>
-            <div style={{ fontSize: 13, fontWeight: 600, color: WALNUT, marginBottom: 12 }}>Send payment request — ${saved.price} due</div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {saved.clientEmail ? (
-                <a href={buildMailto()} style={{ ...S.primaryBtn, display: 'block', textAlign: 'center', textDecoration: 'none', padding: '11px 16px', fontSize: 14 }}>✉ Send payment email</a>
-              ) : <div style={{ fontSize: 12, color: SAGE }}>No email on file.</div>}
-              {saved.clientMobile ? (
-                <button style={{ ...S.ghostBtn, width: '100%', fontSize: 13 }} onClick={() => { navigator.clipboard?.writeText(sms); setCopied(true); setTimeout(() => setCopied(false), 2000) }}>
-                  {copied ? '✓ Copied!' : '📱 Copy SMS payment request'}
-                </button>
-              ) : <div style={{ fontSize: 12, color: SAGE }}>No mobile on file.</div>}
-              <div style={{ fontSize: 11, color: SAGE, wordBreak: 'break-all' }}>Pay link: <a href={saved.payUrl} target="_blank" style={{ color: GOLD }}>{saved.payUrl}</a></div>
-            </div>
-          </div>
-          <button style={{ ...S.ghostBtn, width: '100%' }} onClick={onClose}>Done</button>
-        </div>
-      </div>
-    )
-  }
+  const sectionLabel = (t) => <div style={{ fontSize: 12, color: SAGE, textTransform: 'uppercase', letterSpacing: 0.8, margin: '16px 0 8px' }}>{t}</div>
+  const chip = (on) => ({ padding: '7px 12px', borderRadius: 8, border: `1.5px solid ${on ? WALNUT : BORDER}`, background: on ? WALNUT : WHITE, color: on ? WHITE : WALNUT, cursor: 'pointer', fontSize: 13, fontFamily: 'inherit' })
 
   return (
     <div style={S.modalOverlay}>
-      <div style={S.modal}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 }}>
-          <h3 style={{ margin: 0, fontSize: 18, fontWeight: 700, color: WALNUT, fontFamily: "'Cormorant Garamond', Georgia, serif" }}>Add appointment</h3>
+      <div style={{ ...S.modal, maxWidth: 560, maxHeight: '92vh', overflowY: 'auto' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <h3 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: WALNUT, fontFamily: "'Cormorant Garamond', Georgia, serif" }}>New appointment</h3>
           <button style={S.modalClose} onClick={onClose}>✕</button>
         </div>
-        <div style={{ fontSize: 13, color: SAGE, marginBottom: 20 }}>
-          {date.toLocaleDateString('en-AU', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}
+        <div style={{ fontSize: 13, color: SAGE, marginTop: 4 }}>
+          {date.toLocaleDateString('en-AU', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })} · {LOCATIONS.find(l => l.id === loc)?.name}
         </div>
 
-        <div style={S.formRow}>
-          <div style={S.formField}><label style={S.fieldLabel}>First name *</label><input style={S.input} value={firstName} onChange={e => setFirstName(e.target.value)} placeholder="First name" autoFocus /></div>
-          <div style={S.formField}><label style={S.fieldLabel}>Last name</label><input style={S.input} value={lastName} onChange={e => setLastName(e.target.value)} placeholder="Last name" /></div>
-        </div>
-        <div style={S.formRow}>
-          <div style={S.formField}><label style={S.fieldLabel}>Mobile</label><input style={S.input} type="tel" value={mobile} onChange={e => setMobile(e.target.value)} placeholder="04XX XXX XXX" /></div>
-          <div style={S.formField}><label style={S.fieldLabel}>Email</label><input style={S.input} type="email" value={email} onChange={e => setEmail(e.target.value)} placeholder="email@example.com" /></div>
-        </div>
-
-        {/* Services + add-ons */}
-        <div style={S.formField}>
-          <label style={S.fieldLabel}>Services & add-ons *</label>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {lineItems.map((li, idx) => {
-              const options = li.type === 'service' ? allServices : (allAddons || [])
-              return (
-                <div key={li.key} style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                  <select style={{ ...S.input, flex: 1, fontSize: 13 }} value={li.id} onChange={e => setLineId(li.key, e.target.value)}>
-                    <option value="">— {li.type === 'service' ? 'Select service' : 'Select add-on'} —</option>
-                    {options.map(s => <option key={s.id} value={s.id}>{s.name}{s.duration ? ` · ${fmt(s.duration)}` : ''} · ${s.price}</option>)}
-                  </select>
-                  {lineItems.length > 1 && (
-                    <button style={{ ...S.modalClose, fontSize: 14, flexShrink: 0 }} onClick={() => removeLine(li.key)}>✕</button>
-                  )}
-                </div>
-              )
-            })}
-          </div>
-          <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
-            <button style={{ ...S.adminSmBtn, fontSize: 12 }} onClick={() => addLine('service')}>+ Add service</button>
-            {allAddons?.length > 0 && <button style={{ ...S.adminSmBtn, fontSize: 12 }} onClick={() => addLine('addon')}>+ Add add-on</button>}
-          </div>
-          {totalPrice > 0 && (
-            <div style={{ fontSize: 13, color: SAGE, marginTop: 10, padding: '8px 12px', background: CREAM, borderRadius: 8 }}>
-              Total: <strong style={{ color: GOLD }}>${totalPrice}</strong>
-              {totalDuration > 0 && <> · Duration: <strong style={{ color: WALNUT }}>{fmt(totalDuration)}</strong></>}
+        {/* Client */}
+        {sectionLabel('Client')}
+        {client ? (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 12px', border: `1px solid ${BORDER}`, borderRadius: 10, background: CREAM }}>
+            <div style={{ flex: 1 }}>
+              <div style={{ fontWeight: 700, color: WALNUT }}>{client.first_name} {client.last_name || ''}
+                {history && <span style={{ fontWeight: 400, fontSize: 12, color: SAGE, marginLeft: 8 }}>{history.visits ? `${history.visits} visit${history.visits > 1 ? 's' : ''}` : 'NEW client'}</span>}</div>
+              <div style={{ fontSize: 12, color: SAGE }}>{[client.phone, client.email].filter(Boolean).join(' · ') || 'No contact details'}</div>
+              {history?.notes && <div style={{ fontSize: 12, color: WALNUT, marginTop: 4 }}>📝 {history.notes}</div>}
             </div>
-          )}
-        </div>
+            <button style={S.adminSmBtn} onClick={() => { setClient(null); setSearch('') }}>Change</button>
+          </div>
+        ) : isNew ? (
+          <>
+            <div style={S.formRow}>
+              <div style={S.formField}><label style={S.fieldLabel}>First name *</label><input style={S.input} value={firstName} onChange={e => setFirstName(e.target.value)} autoFocus /></div>
+              <div style={S.formField}><label style={S.fieldLabel}>Last name</label><input style={S.input} value={lastName} onChange={e => setLastName(e.target.value)} /></div>
+            </div>
+            <div style={S.formRow}>
+              <div style={S.formField}><label style={S.fieldLabel}>Mobile</label><input style={S.input} type="tel" value={mobile} onChange={e => setMobile(e.target.value)} placeholder="04XX XXX XXX" /></div>
+              <div style={S.formField}><label style={S.fieldLabel}>Email</label><input style={S.input} type="email" value={email} onChange={e => setEmail(e.target.value)} /></div>
+            </div>
+            <button style={{ ...S.adminSmBtn, marginTop: -4 }} onClick={() => setIsNew(false)}>← Search existing clients instead</button>
+          </>
+        ) : (
+          <div style={{ position: 'relative' }}>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <input style={{ ...S.input, flex: 1, margin: 0 }} value={search} onChange={e => setSearch(e.target.value)} placeholder="Search by name, mobile or email" autoFocus />
+              <button style={S.adminSmBtn} onClick={() => { setIsNew(true); const w = search.trim().split(/\s+/); if (search && !/\d|@/.test(search)) { setFirstName(w[0] || ''); setLastName(w.slice(1).join(' ')) } else if (/@/.test(search)) setEmail(search.trim()); else if (/\d/.test(search)) setMobile(search.trim()) }}>+ New client</button>
+            </div>
+            {results.length > 0 && (
+              <div style={{ border: `1px solid ${BORDER}`, borderRadius: 10, marginTop: 6, overflow: 'hidden' }}>
+                {results.map(r => (
+                  <div key={r.id} onClick={() => { setClient(r); setResults([]) }} style={{ padding: '9px 12px', cursor: 'pointer', borderBottom: `1px solid ${BORDER}`, background: WHITE }}
+                    onMouseEnter={e => e.currentTarget.style.background = CREAM} onMouseLeave={e => e.currentTarget.style.background = WHITE}>
+                    <div style={{ fontWeight: 600, color: WALNUT, fontSize: 14 }}>{r.first_name} {r.last_name || ''}</div>
+                    <div style={{ fontSize: 12, color: SAGE }}>{[r.phone, r.email].filter(Boolean).join(' · ')}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+            {search.trim().length >= 2 && results.length === 0 && <div style={{ fontSize: 12, color: SAGE, marginTop: 6 }}>No match yet — keep typing, or tap + New client.</div>}
+          </div>
+        )}
 
+        {/* Treatments */}
+        {sectionLabel('Treatments')}
         <div style={S.formRow}>
           <div style={S.formField}>
-            <label style={S.fieldLabel}>Staff</label>
-            <select style={S.input} value={staffId} onChange={e => setStaffId(e.target.value)}>
+            <label style={S.fieldLabel}>Therapist</label>
+            <select style={S.input} value={staffId} onChange={e => { setStaffId(e.target.value); setWarning('') }}>
               {staff.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
             </select>
           </div>
           <div style={S.formField}>
             <label style={S.fieldLabel}>Start time</label>
-            <select style={S.input} value={`${startH}:${startM}`} onChange={e => { const [h,m] = e.target.value.split(':').map(Number); setStartH(h); setStartM(m) }}>
+            <select style={S.input} value={`${startH}:${startM}`} onChange={e => { const [h, m] = e.target.value.split(':').map(Number); setStartH(h); setStartM(m); setWarning('') }}>
               {timeOptions.map(t => <option key={`${t.h}:${t.m}`} value={`${t.h}:${t.m}`}>{t.label}</option>)}
             </select>
           </div>
         </div>
-
-        <div style={S.formField}><label style={S.fieldLabel}>Notes</label><input style={S.input} value={notes} onChange={e => setNotes(e.target.value)} placeholder="Any notes…" /></div>
-
-        <div style={S.formField}>
-          <label style={S.fieldLabel}>Status</label>
-          <div style={{ display: 'flex', gap: 8 }}>
-            {[['pencilled','Pencilled-in'],['confirmed','Confirmed']].map(([val,lbl]) => (
-              <button key={val} onClick={() => setStatus(val)}
-                style={{ flex: 1, padding: '9px 12px', borderRadius: 8, border: `1.5px solid ${status === val ? GOLD : BORDER}`, background: status === val ? GOLD : WHITE, color: status === val ? WHITE : WALNUT, cursor: 'pointer', fontSize: 13, fontFamily: 'system-ui, sans-serif' }}>
-                {lbl}
-              </button>
-            ))}
-          </div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {lines.map(li => {
+            const it = item(li)
+            const options = li.type === 'service' ? services : addonChoices
+            const [s, e] = rowTimes[li.key]
+            const notForStaff = li.type === 'service' && it && staffId && !(it.staff || []).includes(staffId)
+            return (
+              <div key={li.key} style={{ border: `1px solid ${BORDER}`, borderRadius: 10, padding: '8px 10px', background: li.type === 'addon' ? CREAM : WHITE }}>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                  <select style={{ ...S.input, flex: 1, margin: 0, fontSize: 13 }} value={li.id} onChange={e => { setLine(li.key, { id: e.target.value, price: '' }); setWarning('') }}>
+                    <option value="">{li.type === 'service' ? 'Choose a treatment…' : 'Choose an add-on…'}</option>
+                    {options.map(o => <option key={o.id} value={o.id}>{li.type === 'addon' ? '+ ' : ''}{o.name}</option>)}
+                  </select>
+                  <span style={{ fontSize: 13, color: SAGE }}>$</span>
+                  <input style={{ ...S.input, width: 80, margin: 0, textAlign: 'right' }} inputMode="decimal" value={li.price !== '' ? li.price : (it ? it.price : '')} onChange={e => setLine(li.key, { price: e.target.value })} disabled={!it} />
+                  {lines.length > 1 && <button style={{ ...S.modalClose, fontSize: 14 }} onClick={() => removeLine(li.key)}>✕</button>}
+                </div>
+                {it && <div style={{ fontSize: 12, color: SAGE, marginTop: 5 }}>{hm(s)} – {hm(e)} · {fmt(it.duration || 0) || 'no extra time'}{li.price !== '' && Number(li.price) !== it.price ? ` · menu price $${it.price}` : ''}</div>}
+                {notForStaff && <div style={{ fontSize: 12, color: '#a0522d', marginTop: 3 }}>{staff.find(x => x.id === staffId)?.name} isn't set up for this treatment.</div>}
+              </div>
+            )
+          })}
         </div>
+        <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+          <button style={S.adminSmBtn} onClick={() => addLine('service')}>+ Treatment</button>
+          <button style={S.adminSmBtn} onClick={() => addLine('addon')}>+ Add-on</button>
+        </div>
+        {totalPrice > 0 && (
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 14, color: WALNUT, marginTop: 12, padding: '10px 12px', background: CREAM, borderRadius: 8 }}>
+            <span>{hm(startH * 60 + startM)} – {hm(startH * 60 + startM + totalDuration)} · {fmt(totalDuration)} <span style={{ color: SAGE }}>(+15 min reset)</span></span>
+            <b>${totalPrice.toFixed(2)}</b>
+          </div>
+        )}
 
-        {error && <div style={{ color: '#c0392b', fontSize: 13, marginTop: 10, padding: '10px 14px', background: '#fdf0ee', borderRadius: 8 }}>{error}</div>}
+        {/* Deposit */}
+        {sectionLabel('Deposit')}
+        {!depOpen ? (
+          <button style={S.adminSmBtn} onClick={() => { setDepOpen(true); if (!depAmount && totalPrice) setDepAmount((Math.round(totalPrice * (DEFAULT_SETTINGS.depositPercent || 50)) / 100).toFixed(2)) }}>+ Add deposit</button>
+        ) : (
+          <div style={{ background: CREAM, borderRadius: 10, padding: 12 }}>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              <span style={{ fontSize: 13, color: WALNUT }}>$</span>
+              <input style={{ ...S.input, width: 110, margin: 0, textAlign: 'right' }} inputMode="decimal" value={depAmount} onChange={e => setDepAmount(e.target.value)} />
+              {[['card', 'EFTPOS'], ['cash', 'Cash'], ['bank_transfer', 'Bank transfer']].map(([m, l]) => <button key={m} style={chip(depMethod === m)} onClick={() => setDepMethod(m)}>{l}</button>)}
+              <button style={{ ...S.modalClose, fontSize: 14, marginLeft: 'auto' }} onClick={() => { setDepOpen(false); setDepAmount('') }}>✕</button>
+            </div>
+            <div style={{ fontSize: 12, color: SAGE, marginTop: 6 }}>Taken now (e.g. over the phone by card). {deposit > 0 && totalPrice > 0 ? `$${(totalPrice - deposit).toFixed(2)} left to pay on the day.` : ''}</div>
+          </div>
+        )}
 
-        <div style={{ display: 'flex', gap: 12, marginTop: 20 }}>
+        {/* Status + notes */}
+        {sectionLabel('Booking')}
+        <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
+          {[['confirmed', 'Confirmed'], ['pencilled', 'Pencilled-in']].map(([val, lbl]) => (
+            <button key={val} onClick={() => setStatus(val)} style={{ ...chip(status === val), flex: 1, padding: '9px 12px' }}>{lbl}</button>
+          ))}
+        </div>
+        <input style={S.input} value={notes} onChange={e => setNotes(e.target.value)} placeholder="Note for this booking (optional)" />
+
+        {warning && <div style={{ color: '#8a5a00', fontSize: 13, marginTop: 12, padding: '10px 14px', background: '#fff6e0', borderRadius: 8 }}>⚠ {warning}</div>}
+        {error && <div style={{ color: '#c0392b', fontSize: 13, marginTop: 12, padding: '10px 14px', background: '#fdf0ee', borderRadius: 8 }}>{error}</div>}
+
+        <div style={{ display: 'flex', gap: 12, marginTop: 18 }}>
           <button style={{ ...S.ghostBtn, flex: 1 }} onClick={onClose} disabled={loading}>Cancel</button>
-          <button style={{ ...S.primaryBtn, flex: 2, opacity: loading ? 0.7 : 1 }} onClick={save} disabled={loading}>{loading ? 'Saving…' : 'Save appointment'}</button>
+          <button style={{ ...S.primaryBtn, flex: 2, opacity: loading ? 0.7 : 1 }} onClick={save} disabled={loading}>{loading ? 'Saving…' : warning ? 'Save anyway' : 'Save appointment'}</button>
         </div>
       </div>
     </div>
@@ -3185,7 +3239,7 @@ function ApptDetailModal({ appt, group, staff, allServices, onClose, onStatusCha
             <div style={{ display: 'flex', gap: 8, margin: '12px 0 6px', flexWrap: 'wrap' }}>
               <button style={{ ...S.adminSmBtn, padding: '6px 14px', fontSize: 13 }} onClick={() => setMode('edit')}>Edit</button>
               <button style={{ ...S.adminSmBtn, padding: '6px 14px', fontSize: 13 }} onClick={() => onReschedule ? onReschedule(apptData) : setMode('edit')}>Reschedule</button>
-              {onBookNext && client && <button style={{ ...S.adminSmBtn, padding: '6px 14px', fontSize: 13 }} onClick={() => onBookNext(client)}>Book next</button>}
+              {onBookNext && client && <button style={{ ...S.adminSmBtn, padding: '6px 14px', fontSize: 13 }} onClick={() => onBookNext({ ...client, id: apptData.client_id })}>Book next</button>}
               <button style={{ ...S.adminSmBtn, padding: '6px 14px', fontSize: 13, color: '#c0392b', borderColor: confirmCancel ? '#c0392b' : BORDER }}
                 onClick={() => confirmCancel ? updateStatus('cancelled') : setConfirmCancel(true)}>
                 {confirmCancel ? 'Tap again to cancel' : 'Cancel'}
@@ -3194,7 +3248,7 @@ function ApptDetailModal({ appt, group, staff, allServices, onClose, onStatusCha
           )}
           {done && onBookNext && client && (
             <div style={{ margin: '12px 0 6px' }}>
-              <button style={{ ...S.adminSmBtn, padding: '6px 14px', fontSize: 13 }} onClick={() => onBookNext(client)}>Book next</button>
+              <button style={{ ...S.adminSmBtn, padding: '6px 14px', fontSize: 13 }} onClick={() => onBookNext({ ...client, id: apptData.client_id })}>Book next</button>
             </div>
           )}
 
